@@ -1,7 +1,8 @@
 {
   "port": 8787,
-  "retentionSec": 3600,
+  "retentionSec": 14400,
   "segmentSec": 10,
   "bufferDir": "buffer",
-  "webDir": "web"
+  "webDir": "web",
+  "chunkSec": 30
 }

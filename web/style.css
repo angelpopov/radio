@@ -156,9 +156,10 @@ html, body {
 #stage {
   flex: 1;
   display: flex;
-  align-items: center;
-  justify-content: center;
+  flex-direction: column;
+  align-items: stretch;
   min-height: 0;
+  padding: 0 24px 16px;
 }
 
 #stage-msg {
@@ -167,6 +168,133 @@ html, body {
   text-align: center;
   padding: 24px;
 }
+
+#stage-msg:empty { display: none; }
+
+#stage-msg:not(:empty) {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#chunks-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+#chunks-wrap[hidden] { display: none; }
+
+#chunks-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+#chunks-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  text-align: left;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+#chunks-table td {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+#chunks-table tbody tr {
+  cursor: pointer;
+}
+
+#chunks-table tbody tr:hover,
+#chunks-table tbody tr:focus-visible {
+  background: var(--panel-2);
+  outline: none;
+}
+
+#chunks-table tbody tr {
+  transition: background 0.15s;
+}
+
+#chunks-table tbody tr.playing,
+#chunks-table tbody tr.playing:hover {
+  background: rgba(232, 84, 63, 0.14);
+}
+
+#chunks-table tbody tr.playing td:first-child {
+  color: var(--accent-2);
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+#chunks-table tbody tr:last-child td { border-bottom: 0; }
+
+#chunks-table td.dur { width: 32%; min-width: 170px; }
+
+.dur-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dur-text {
+  flex: none;
+  min-width: 3.4em;
+  color: var(--muted);
+}
+
+.dur-bar {
+  flex: 1;
+  min-width: 60px;
+  height: 6px;
+  background: var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.dur-bar > i {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+
+.dur-bar > i.speech { background: #e8a33d; }
+.dur-bar > i.music { background: #4d9de0; }
+.dur-bar > i.other { background: #565b66; }
+
+.kind-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.kind-badge::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: none;
+}
+
+.kind-badge.speech::before { background: #e8a33d; }
+.kind-badge.music::before { background: #4d9de0; }
+.kind-badge.other::before { background: #565b66; }
 
 /* ----------------------------------------------------------- player bar --- */
 

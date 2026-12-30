@@ -24,6 +24,8 @@ const tlCursorTime = $('#tl-cursor-time');
 const tlLeft = $('#tl-left');
 const tlRight = $('#tl-right');
 const tlLabels = $('#tl-labels');
+const chunksWrap = $('#chunks-wrap');
+const chunksBody = $('#chunks-body');
 const volume = $('#volume');
 
 let hls = null;
@@ -31,6 +33,14 @@ let selectedId = null;
 let stationsCache = [];
 let win = { from: 0, to: 0, liveAt: 0, segments: [] }; // epoch seconds
 let labelsCache = []; // [{seq, start, end, kind}] epoch seconds
+let chunksCache = []; // [{start, end, kind, …}] in wall-clock order — server
+// chunks when the chunk builder has produced any, else the client-side
+// groupChunks(labelsCache) fallback
+let serverChunks = []; // raw /api/stations/:id/chunks payload cache
+let chunkRows = []; // [{tr, start, end}] parallel to chunksCache
+let activeChunkIdx = -1;
+let activeRow = null;
+let lastScrolledKey = null;
 let dragging = false;
 let pollStationsTimer = null;
 let pollSegmentsTimer = null;
@@ -70,6 +80,15 @@ const durLabel = (s) => {
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   return h > 0 ? `${h}ч ${m}м` : `${m}м`;
+};
+
+const durClock = (s) => {
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const mm = String(m).padStart(h ? 2 : 1, '0');
+  return `${h ? h + ':' : ''}${mm}:${String(sec).padStart(2, '0')}`;
 };
 
 // ------------------------------------------------------------------ stations --
@@ -160,28 +179,184 @@ const KIND_BG = { speech: 'реч', music: 'музика', other: 'друго' }
 async function loadLabels() {
   if (!selectedId) return;
   try {
-    const res = await fetch(`/api/stations/${selectedId}/labels`);
-    const data = await res.json();
+    const [labelsRes, chunksRes] = await Promise.all([
+      fetch(`/api/stations/${selectedId}/labels`),
+      fetch(`/api/stations/${selectedId}/chunks`),
+    ]);
+    const data = await labelsRes.json();
     labelsCache = data.labels ?? [];
+    // Server chunks win when the chunk builder has produced any; otherwise the
+    // table falls back to the client-side groupChunks() merge (same rules as
+    // the script, minus the 30 s absorption) so a fresh/never-built buffer
+    // still shows rows instead of an empty panel.
+    try {
+      const cdata = await chunksRes.json();
+      serverChunks = cdata.chunks ?? [];
+    } catch {
+      serverChunks = [];
+    }
     drawLabels();
+    renderChunks();
   } catch {
     /* transient */
   }
 }
 
+// Merge consecutive same-kind labels into content chunks. Boundary jitter
+// between segments (and the ~1 s overlaps after a clock step) is under 1.5 s;
+// larger holes stay separate chunks.
+function groupChunks(labels) {
+  const chunks = [];
+  for (const l of labels) {
+    const last = chunks[chunks.length - 1];
+    if (last && last.kind === l.kind && l.start <= last.end + 1.5) {
+      last.end = Math.max(last.end, l.end);
+    } else {
+      chunks.push({ start: l.start, end: l.end, kind: l.kind });
+    }
+  }
+  return chunks;
+}
+
+// Peak per-segment score of a server chunk, for the row tooltip. scores[i] is
+// [speech, music, other] for seqs[i], positionally aligned.
+function peakScore(c) {
+  if (!Array.isArray(c.scores) || !c.scores.length) return null;
+  let peak = 0;
+  for (const s of c.scores) {
+    for (const v of s ?? []) if (typeof v === 'number' && v > peak) peak = v;
+  }
+  return peak;
+}
+
+function renderChunks() {
+  const scrollTop = chunksWrap.scrollTop;
+  chunksBody.innerHTML = '';
+  const chunks = win.segments.length
+    ? serverChunks.length
+      ? serverChunks
+      : groupChunks(labelsCache)
+    : [];
+  chunksCache = chunks;
+  chunkRows = [];
+  activeChunkIdx = -1;
+  activeRow = null;
+  chunksWrap.hidden = chunks.length === 0;
+  let maxDur = 0;
+  for (const c of chunks) maxDur = Math.max(maxDur, c.end - c.start);
+  maxDur = maxDur || 1;
+  for (const c of chunks) {
+    const tr = document.createElement('tr');
+    tr.tabIndex = 0;
+    tr.title = `Пусни от ${clockSec(c.start)}`;
+    if (typeof c.duration === 'number' && c.seqs?.length) {
+      const peak = peakScore(c);
+      tr.title += peak
+        ? ` · ${c.seqs.length} сегмента · пик ${peak.toFixed(2)}`
+        : ` · ${c.seqs.length} сегмента`;
+    }
+    const start = document.createElement('td');
+    start.textContent = clockSec(c.start);
+    const end = document.createElement('td');
+    end.textContent = clockSec(c.end);
+    const kind = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = 'kind-badge ' + c.kind;
+    badge.textContent = KIND_BG[c.kind] ?? c.kind;
+    kind.appendChild(badge);
+    const dur = document.createElement('td');
+    dur.className = 'dur';
+    const durCell = document.createElement('div');
+    durCell.className = 'dur-cell';
+    const durText = document.createElement('span');
+    durText.className = 'dur-text';
+    const d = c.end - c.start;
+    durText.textContent = durClock(d);
+    const bar = document.createElement('span');
+    bar.className = 'dur-bar';
+    const barFill = document.createElement('i');
+    barFill.className = c.kind;
+    barFill.style.width = ((d / maxDur) * 100).toFixed(1) + '%';
+    bar.appendChild(barFill);
+    durCell.append(durText, bar);
+    dur.appendChild(durCell);
+    tr.append(start, end, kind, dur);
+    const play = () => playChunk(c);
+    tr.addEventListener('click', play);
+    tr.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        play();
+      }
+    });
+    chunkRows.push({ tr, start: c.start, end: c.end });
+    chunksBody.appendChild(tr);
+  }
+  chunksWrap.scrollTop = scrollTop;
+  updateActiveChunk();
+}
+
+// Index of the chunk covering wall-clock t (chunks are sorted, disjoint).
+function findChunkIndex(t) {
+  let lo = 0;
+  let hi = chunksCache.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const c = chunksCache[mid];
+    if (t < c.start) hi = mid - 1;
+    else if (t >= c.end) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+// Highlight the chunk under the playhead while audio is playing. Only touches
+// the DOM when the active chunk changes; the row is scrolled into view once
+// per chunk (not on every 5 s label poll re-render).
+function updateActiveChunk() {
+  let idx = -1;
+  if (selectedId && chunksCache.length && !audio.paused && !audio.ended) {
+    const t = currentWallTime();
+    idx = findChunkIndex(t);
+    if (idx < 0) {
+      // Labels lag the live edge (segment settle + classifier + 5 s poll);
+      // while playing in that unlabeled tail near live, keep the last known
+      // chunk highlighted instead of blinking the marker off.
+      const last = chunksCache[chunksCache.length - 1];
+      if (t >= last.end && win.segments.length && win.to - t <= 60) {
+        idx = chunksCache.length - 1;
+      }
+    }
+  }
+  if (idx === activeChunkIdx) return;
+  if (activeRow) activeRow.classList.remove('playing');
+  activeChunkIdx = idx;
+  activeRow = idx >= 0 ? chunkRows[idx].tr : null;
+  if (!activeRow) {
+    lastScrolledKey = null;
+    return;
+  }
+  activeRow.classList.add('playing');
+  const key = chunkRows[idx].start;
+  if (key !== lastScrolledKey) {
+    lastScrolledKey = key;
+    if (!chunksWrap.matches(':hover')) {
+      activeRow.scrollIntoView({ block: 'nearest' });
+    }
+  }
+}
+
+function playChunk(chunk) {
+  if (!selectedId || !win.segments.length) return;
+  seekTo(chunk.start);
+  audio.play().catch(() => {});
+  updateHandle();
+}
+
 function drawLabels() {
   tlLabels.innerHTML = '';
   if (!labelsCache.length || !win.segments.length) return;
-  // merge adjacent same-kind labels into runs before drawing
-  const runs = [];
-  for (const l of labelsCache) {
-    const last = runs[runs.length - 1];
-    if (last && last.kind === l.kind && Math.abs(last.end - l.start) < 0.5) {
-      last.end = l.end;
-    } else {
-      runs.push({ ...l });
-    }
-  }
+  const runs = groupChunks(labelsCache);
   for (const r of runs) {
     const a = Math.max(r.start, win.from);
     const b = Math.min(r.end, win.to);
@@ -318,6 +493,7 @@ function rafLoop() {
   if (wallOrigin && Math.abs(ct - lastCt) > 2.5) setWallOrigin(ct);
   lastCt = ct;
   updateHandle();
+  updateActiveChunk();
   requestAnimationFrame(rafLoop);
 }
 
@@ -497,8 +673,10 @@ async function select(id) {
   wallOrigin = null;
   win = { from: 0, to: 0, liveAt: 0, segments: [] };
   labelsCache = [];
+  serverChunks = [];
   drawTimeline();
   drawLabels();
+  renderChunks();
 
   await loadSegments();
   await loadLabels();
@@ -587,10 +765,12 @@ volume.addEventListener('input', () => {
 audio.addEventListener('play', () => {
   iconPlay.style.display = 'none';
   iconPause.style.display = '';
+  updateActiveChunk();
 });
 audio.addEventListener('pause', () => {
   iconPlay.style.display = '';
   iconPause.style.display = 'none';
+  updateActiveChunk();
 });
 
 // ----------------------------------------------------------------- polling --

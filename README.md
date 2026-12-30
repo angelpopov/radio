@@ -40,6 +40,7 @@ nohup setsid node server.js >> server.log 2>&1 & disown
 | `webDir`       | `web`    | Static files (UI + vendored hls.js)  |
 | `modelDir`     | `models` | YAMNet model + class map             |
 | `labelWorkers` | `2`      | Parallel speech/music classifiers    |
+| `chunkSec`     | `30`     | Chunk-builder cadence per station    |
 
 ### `stations.json`
 
@@ -54,21 +55,30 @@ BBC, Радио 1, Радио Фокус.
 
 ```
 ffmpeg -i <stream url> -c copy -f segment -segment_format mpegts \
-       -segment_time 10 -reset_timestamps 1 \
+       -segment_time 10 \
        -segment_start_number <epoch%100000> buffer/<id>/seg_%06d.ts
 ```
 
 On exit the supervisor restarts it with exponential backoff (1 s → 30 s cap,
 reset after 2 min of uptime), so stream drops and 302 rotations recover on
-their own. `-segment_start_number` matters across restarts: the muxer
-restarts numbering at 0 by default, which would overwrite survivors of the
-previous run — epoch-seconds mod 100k is always ahead of anything written in
-the last ~28 h while staying small enough for playlists.
+their own. Stream timestamps are kept continuous across segments (`-reset_timestamps`
+is deliberately omitted): resetting them made every segment start at the same
+PTS, which made hls.js collapse newly appended MP3 fragments onto the previous
+timeline and stall at segment boundaries. On a recorder restart the timestamp
+sequence resets, so the playlist emits `#EXT-X-DISCONTINUITY` before the first
+segment of the new era. `-segment_start_number` matters across restarts: the
+muxer restarts numbering at 0 by default, which would overwrite survivors of
+the previous run — epoch-seconds mod 100k is always ahead of anything written
+in the last ~28 h while staying small enough for playlists.
 
-**Wall-clock mapping** — segment boundaries come from file mtimes: a segment
-*ends* when ffmpeg finished writing it and *starts* where the previous one
-ended. A segment counts as settled once it's untouched for ≥2 s and non-empty.
-Gaps in recording (station down, restart) simply become one long segment.
+**Wall-clock mapping** — each contiguous recording run (consecutive segment
+numbers) is anchored at the mtime of its last settled segment and laid out
+backwards in nominal `segmentSec` steps. That keeps the run contiguous in
+wall time, playlist PDT and label bounds even when `ntpd` steps the system
+clock forward (raw mtimes would otherwise leave fake 3–4 s holes). A segment
+counts as settled once it's untouched for ≥2 s and non-empty. A recorder
+restart starts a new seq run, preserving the real gap and emitting an HLS
+discontinuity.
 
 **Reaper** — every 15 s, deletes segments older than `retentionSec` + 2×
 `segmentSec` (≈0.5 GB/hour total across all nine stations).
@@ -99,9 +109,42 @@ run via `onnxruntime-node`) and folded into `speech` / `music` / `other`:
 - Result lands in a JSON sidecar (`buffer/<id>/seg_NNNNNN.json`, ~200 B)
   with `{start, end, kind, scores}`; the reaper deletes sidecars alongside
   their segments, and the UI draws them as a colored band under the
-  timeline. Failed segments retry up to 3× then stay unlabeled (grey).
+  timeline. `/api/labels` serves each label with the segment's current
+  normalized bounds (ignoring any stale start/end in the sidecar). Failed
+  segments retry up to 3× then stay unlabeled (grey).
 - On startup everything already on disk is re-queued (backfill) — segments
   that already have a sidecar are skipped, so restarts are cheap.
+
+**Chunking** — `scripts/build-chunks.mjs` folds the sidecars into content
+chunks, one file per chunk in `buffer/<id>/chunks/chunk_<round(start)>.json`:
+
+```json
+{"station":"bbc","id":7,"start":1798637907.073,"end":1798637937.073,
+ "kind":"speech","duration":30,"seqs":[37779,37780,37781],
+ "kinds":["speech","speech","speech"],
+ "scores":[[0.529,0.266,0.106],[0.594,0.272,0.114],[0.535,0.202,0.127]]}
+```
+
+- Bounds are re-derived from the segment files through `lib/segments.mjs`
+  (the same code `/api/…/labels` uses), **not** from the sidecars: a
+  sidecar's `start`/`end` is stamped at classify time and goes stale after an
+  NTP re-anchor (neighbours in one buffer drift up to ~9 s apart).
+- Consecutive same-kind segments merge while the gap stays ≤ 1.5 s; a kind
+  flip or a larger gap starts a new chunk.
+- Runs shorter than 30 s are absorbed by their longer neighbour (the
+  neighbour's kind wins, bounds stretch over the short run) so chunk
+  coverage has no holes; `other` chunks are emitted like any kind. An
+  absorbed run makes its chunk "mixed" — the chunk `kind` is the neighbour's,
+  the per-segment truth stays in `kinds`/`scores`.
+- Writes are atomic (`.tmp` + rename) and **write-then-prune**: every chunk
+  is rewritten first, untouched leftovers are deleted after, so a pass killed
+  mid-run can never empty the directory. Unchanged chunks aren't rewritten
+  (no mtime churn); a pass that changed nothing logs nothing.
+- The server spawns it **per station, sequentially** every `chunkSec` (30 s):
+  `node scripts/build-chunks.mjs --station <id>`, one child at a time, 60 s
+  SIGKILL timeout per station, a skipped tick if a chain overruns, child
+  SIGTERM'd on shutdown. Run it by hand for all stations with
+  `node scripts/build-chunks.mjs` (`--dry-run` prints without writing).
 
 Fetch the model once (gitignored, SHA-256 pinned):
 
@@ -121,6 +164,7 @@ prints top classes + verdict).
 | `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` |
 | `GET /api/stations/:id/segments` | `{id, from, to, liveAt, segments: [{seq, url, start, end}]}` (epoch seconds) |
 | `GET /api/stations/:id/labels` | `{id, from, to, labels: [{seq, start, end, kind}]}` — `kind` ∈ speech/music/other |
+| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{station, id, start, end, kind, duration, seqs, kinds, scores}]}` — sorted by start; `scores[i]` is the `[speech, music, other]` triple of `seqs[i]` |
 | `GET /hls/:id/playlist.m3u8`   | Sliding playlist with PDT tags                 |
 | `GET /hls/:id/seg_NNNNNN.ts`   | Segment files                                  |
 
@@ -134,6 +178,12 @@ prints top classes + verdict).
   the recorded window
 - Speech/music band under the timeline (amber = speech, blue = music,
   grey = other/unknown), refreshed with the 5 s poll
+- Chunk table (speech/music/other runs with start/end/duration) — rendered
+  from `/api/stations/:id/chunks` when the chunk builder has produced any,
+  else merged client-side from the labels with the same 1.5 s rule; clicking
+  a row seeks to the beginning of that chunk and starts playback. The row for
+  the chunk under the playhead is highlighted while playing, and each row's
+  duration bar is proportional to the chunk's length
 - LIVE button — server-anchored jump back to the edge; lights up when within
   30 s of live
 - Deep links: `/?station=<id>` auto-selects a station
@@ -155,11 +205,13 @@ prints top classes + verdict).
   so a restart renumbers and eras interleave in seq space. Wall-clock order
   (mtime) is what the playlist, hls.js and the DVR care about; seq is only
   a filename/sidecar identity.
-- **Segment bounds are nominal** (`end = mtime`, `start = end − 10 s`), not
-  chained to the previous segment's mtime. Chaining used to stretch one
-  segment over a whole recording gap — with eras interleaved that produced
-  4-minute `EXTINF`s and backwards PDT jumps, and hls.js stalled mid-DVR.
-  Holes between eras now just drop out of the timeline.
+- **Segment bounds are normalized per consecutive-seq run**: the last
+  settled segment's mtime anchors the run's end, and every segment in the run
+  gets a fixed `segmentSec` width back-to-back. Chaining raw mtimes used to
+  stretch one segment over a whole recording gap / NTP step (4-minute
+  `EXTINF`s and backwards PDT jumps, hls.js stalled mid-DVR); using raw
+  `end = mtime, start = end − 10 s` left 3–4 s holes whenever ntpd stepped
+  the clock. Seq jumps still preserve the real gap between recording runs.
 - **Wall time propagates from a seek anchor, not from the fragment list.**
   hls.js renumbers fragments on level updates — the whole DVR window can
   slide under a stationary playhead (same PDTs, new media origin) — which
@@ -182,7 +234,8 @@ prints top classes + verdict).
   station (56–320 kbps streams → ~0.5 GB/hour total). Shrink `retentionSec`
   to trim.
 - **Headless testing** — `scripts/cdp-labels-test.mjs` (label bands + DVR
-  seek) and `scripts/cdp-stall-test.mjs` (playlist shape, slider click,
+  seek), `scripts/cdp-chunks-test.mjs` (chunk table from the endpoint, row
+  click seek) and `scripts/cdp-stall-test.mjs` (playlist shape, slider click,
   45 s playback-from-the-past, goLive) drive Chrome via CDP and assert
   against the page's `audio`/`hls`/`win` globals. Run from the project
   directory (Chrome must be on PATH).

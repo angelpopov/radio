@@ -13,8 +13,10 @@
 //   GET /hls/:id/seg_NNNNNN.ts           - the segments themselves
 //   /...                                 - the web UI
 //
-// Segment wall-clock boundaries are derived from file mtimes: a segment ends
-// when ffmpeg finished writing it, and starts where the previous one ended.
+// Segment wall-clock boundaries are normalized per recording run: a segment
+// ends when ffmpeg finished writing it, and a run's segments are laid out
+// back-to-back at their nominal duration so NTP clock steps cannot punch
+// holes into the timeline.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -22,6 +24,13 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import {
+  SEG_JSON,
+  sidecarOf,
+  listSegments,
+  segmentBounds,
+  settledInWindow,
+} from './lib/segments.mjs';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,10 +45,12 @@ const WEB_DIR = path.join(ROOT, config.webDir ?? 'web');
 const SETTLE_MS = 2000; // segment untouched this long counts as complete
 const REAPER_INTERVAL_MS = 15_000;
 
-const SEG_NAME = /^seg_(\d+)\.ts$/;
-const SEG_JSON = /^seg_(\d+)\.json$/;
-
-const sidecarOf = (tsName) => tsName.replace(/\.ts$/, '.json');
+// Segment geometry knobs handed to lib/segments.mjs (see there for why the
+// bounds are normalized rather than read off raw mtimes).
+const BOUNDS = { segmentSec: SEGMENT, settleMs: SETTLE_MS };
+const boundsOf = (segs, now) => segmentBounds(segs, { ...BOUNDS, now });
+const settledOf = (bounds, now) =>
+  settledInWindow(bounds, { ...BOUNDS, now, retentionSec: RETENTION });
 
 // classifier tuning
 const MODEL_DIR = path.join(ROOT, config.modelDir ?? 'models');
@@ -55,64 +66,10 @@ function log(rec, msg) {
   console.log(`[${ts}] ${rec.station.label}: ${msg}`);
 }
 
-// ---------------------------------------------------------------- segments --
-
-// Returns { segs, labeled }: segs sorted by mtime (write order), labeled =
-// set of seq numbers that already have a sidecar (i.e. a classification on
-// disk). Sorted by mtime, not seq: a recorder restart renumbers from
-// epoch-seconds mod 100k, so eras interleave in seq space — but wall-clock
-// order is what the playlist, hls.js and the DVR all care about.
-async function listSegments(rec) {
-  let entries;
-  try {
-    entries = await fsp.readdir(rec.dir);
-  } catch {
-    return { segs: [], labeled: new Set() };
-  }
-  const segs = [];
-  const labeled = new Set();
-  for (const name of entries) {
-    const m = SEG_NAME.exec(name);
-    if (!m) {
-      const j = SEG_JSON.exec(name);
-      if (j) labeled.add(Number(j[1]));
-      continue;
-    }
-    let st;
-    try {
-      st = await fsp.stat(path.join(rec.dir, name));
-    } catch {
-      continue; // vanished mid-scan
-    }
-    segs.push({ name, seq: Number(m[1]), size: st.size, mtime: st.mtimeMs });
-  }
-  segs.sort((a, b) => a.mtime - b.mtime || a.seq - b.seq);
-  return { segs, labeled };
-}
-
-// Wall-clock boundaries per segment. `end` = mtime (when ffmpeg closed it),
-// `start` = end − SEGMENT (nominal). Chaining start = previous mtime used to
-// stretch one segment over a whole recording gap, but with eras interleaved
-// in seq space that produced 4-minute EXTINFs and backwards PDT jumps —
-// hls.js stalls on them mid-DVR. Nominal bounds keep every segment a clean
-// ~10 s; holes between eras simply drop out of the timeline.
-function segmentBounds(segs) {
-  return segs.map((s) => {
-    const end = s.mtime;
-    const start = end - SEGMENT * 1000;
-    return { ...s, start, end, dur: SEGMENT };
-  });
-}
-
-function settledInWindow(bounds, now) {
-  const from = now - RETENTION * 1000;
-  return bounds.filter((s) => s.size > 0 && now - s.end >= SETTLE_MS && s.end > from);
-}
-
 // ----------------------------------------------------------------- playlist --
 
 function buildPlaylist(bounds, now) {
-  const use = settledInWindow(bounds, now);
+  const use = settledOf(bounds, now);
   const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
   if (use.length > 0) {
     lines.push(`#EXT-X-TARGETDURATION:${SEGMENT}`);
@@ -120,10 +77,15 @@ function buildPlaylist(bounds, now) {
     // smallest seq in the window can be ancient. hls.js only uses it to
     // number fragments; the URI and PDT carry the real identity.
     lines.push('#EXT-X-MEDIA-SEQUENCE:0');
+    let prev = null;
     for (const s of use) {
+      // A seq jump means a new ffmpeg run: its stream timestamps restarted,
+      // so tell the player not to reuse the previous era's timeline.
+      if (prev && s.seq !== prev.seq + 1) lines.push('#EXT-X-DISCONTINUITY');
       lines.push(`#EXT-X-PROGRAM-DATE-TIME:${new Date(s.start).toISOString()}`);
       lines.push(`#EXTINF:${s.dur.toFixed(3)},`);
       lines.push(s.name);
+      prev = s;
     }
   }
   return lines.join('\n') + '\n';
@@ -147,7 +109,13 @@ function spawnFfmpeg(rec) {
     '-f', 'segment',
     '-segment_format', 'mpegts',
     '-segment_time', String(SEGMENT),
-    '-reset_timestamps', '1',
+    // Do NOT pass -reset_timestamps 1: it makes every segment start at the
+    // same PTS (1.4 s). hls.js then collapses newly appended fragments onto
+    // the previous fragment's timeline on live playlist updates (MP3
+    // stations in particular: startPTS stays identical -> duration 0,
+    // bufferAppendNoProgress, playback stalls at the segment boundary).
+    // Keep timestamps continuous across segments; recorder restarts get an
+    // #EXT-X-DISCONTINUITY tag in buildPlaylist instead.
     // The segment muxer restarts numbering at 0 on every ffmpeg launch, which
     // would overwrite survivors of the previous run (and confuse the reaper /
     // label sidecars). Start from epoch-seconds mod 100k: always ahead of any
@@ -228,7 +196,7 @@ async function initRecorder(station, delayMs) {
 
 async function reap(rec) {
   const now = Date.now();
-  const { segs, labeled } = await listSegments(rec);
+  const { segs, labeled } = await listSegments(rec.dir);
   const cutoff = now - (RETENTION + 2 * SEGMENT) * 1000;
   for (const s of segs) {
     if (s.mtime < cutoff) {
@@ -237,7 +205,7 @@ async function reap(rec) {
     }
   }
   // recorded span = first settled segment start .. last settled segment end
-  const settled = settledInWindow(segmentBounds(segs), now);
+  const settled = settledOf(boundsOf(segs, now), now);
   rec.recordedSec =
     settled.length > 0
       ? Math.min(RETENTION, Math.max(0, (settled[settled.length - 1].end - settled[0].start) / 1000))
@@ -462,9 +430,9 @@ async function backfillLabels() {
   const now = Date.now();
   let total = 0;
   for (const rec of recs.values()) {
-    const { segs, labeled } = await listSegments(rec);
+    const { segs, labeled } = await listSegments(rec.dir);
     let n = 0;
-    for (const s of settledInWindow(segmentBounds(segs), now)) {
+    for (const s of settledOf(boundsOf(segs, now), now)) {
       enqueueSegment(rec, s, labeled);
       n++;
     }
@@ -559,8 +527,8 @@ async function handle(req, res) {
     const rec = recs.get(decodeURIComponent(m[1]));
     if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
     const now = Date.now();
-    const { segs } = await listSegments(rec);
-    const bounds = settledInWindow(segmentBounds(segs), now);
+    const { segs } = await listSegments(rec.dir);
+    const bounds = settledOf(boundsOf(segs, now), now);
     return sendJSON(res, {
       id: rec.station.id,
       from: (now - RETENTION * 1000) / 1000,
@@ -581,6 +549,10 @@ async function handle(req, res) {
     if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
     const now = Date.now();
     const from = now - RETENTION * 1000;
+    const { segs } = await listSegments(rec.dir);
+    const boundBySeq = new Map(
+      boundsOf(segs, now).map((s) => [s.seq, s])
+    );
     const labels = [];
     let entries = [];
     try {
@@ -591,17 +563,22 @@ async function handle(req, res) {
     for (const name of entries) {
       const jm = SEG_JSON.exec(name);
       if (!jm) continue;
+      const seq = Number(jm[1]);
+      // Sidecar start/end are written when the segment is classified and can
+      // be stale after later NTP re-anchoring; always serve the current
+      // normalized bounds from the segment itself.
+      const bound = boundBySeq.get(seq);
+      if (!bound || bound.end < from) continue;
       let obj;
       try {
         obj = JSON.parse(await fsp.readFile(path.join(rec.dir, name), 'utf8'));
       } catch {
         continue; // mid-write or corrupt — skip until next poll
       }
-      if (typeof obj.end !== 'number' || obj.end * 1000 < from) continue;
       labels.push({
-        seq: Number(jm[1]),
-        start: obj.start,
-        end: obj.end,
+        seq,
+        start: bound.start / 1000,
+        end: bound.end / 1000,
         kind: obj.kind === 'speech' || obj.kind === 'music' ? obj.kind : 'other',
       });
     }
@@ -614,13 +591,46 @@ async function handle(req, res) {
     });
   }
 
+  // GET /api/stations/:id/chunks
+  // Serves the chunk files scripts/build-chunks.mjs writes into
+  // buffer/<id>/chunks/. Stale at worst by one chunkSec pass; the file list
+  // is small (tens of entries) so it is read per request, not cached.
+  if ((m = /^\/api\/stations\/([^/]+)\/chunks$/.exec(p))) {
+    const rec = recs.get(decodeURIComponent(m[1]));
+    if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
+    const now = Date.now();
+    let entries = [];
+    try {
+      entries = await fsp.readdir(path.join(rec.dir, 'chunks'));
+    } catch {
+      /* no chunks yet (script never ran / fresh buffer) */
+    }
+    const chunks = [];
+    for (const name of entries) {
+      if (!/^chunk_.*\.json$/.test(name)) continue;
+      try {
+        chunks.push(JSON.parse(await fsp.readFile(path.join(rec.dir, 'chunks', name), 'utf8')));
+      } catch {
+        continue; // mid-write (the .tmp+rename dance makes this rare)
+      }
+    }
+    chunks.sort((a, b) => a.start - b.start);
+    return sendJSON(res, {
+      id: rec.station.id,
+      from: (now - RETENTION * 1000) / 1000,
+      to: now / 1000,
+      chunks,
+    });
+  }
+
   // GET /hls/:id/playlist.m3u8
   if ((m = /^\/hls\/([^/]+)\/playlist\.m3u8$/.exec(p))) {
     const rec = recs.get(decodeURIComponent(m[1]));
     if (!rec) return sendText(res, 'unknown station', 'text/plain', 404);
-    const { segs } = await listSegments(rec);
-    const bounds = segmentBounds(segs);
-    return sendText(res, buildPlaylist(bounds, Date.now()), 'application/vnd.apple.mpegurl');
+    const now = Date.now();
+    const { segs } = await listSegments(rec.dir);
+    const bounds = boundsOf(segs, now);
+    return sendText(res, buildPlaylist(bounds, now), 'application/vnd.apple.mpegurl');
   }
 
   // GET /hls/:id/seg_NNNNNN.ts
@@ -669,6 +679,67 @@ const reaperTimer = setInterval(() => {
   for (const rec of recs.values()) reap(rec).catch(() => {});
 }, REAPER_INTERVAL_MS);
 
+// ------------------------------------------------------------------- chunks --
+
+// The chunk job is scripts/build-chunks.mjs, spawned once per station in
+// stations.json order, sequentially, every CHUNK_INTERVAL_MS. Sequential
+// because each pass is cheap (<1 s: sidecar reads + a few small writes) and
+// one process at a time keeps the I/O off the reaper's back; a per-station
+// child also means a corrupt sidecar flood fails one station, not the tick.
+const CHUNK_SCRIPT = path.join(ROOT, 'scripts', 'build-chunks.mjs');
+const CHUNK_INTERVAL_MS = (config.chunkSec ?? 30) * 1000;
+const CHUNK_TIMEOUT_MS = 60_000; // a wedged child must not stall the chain
+
+let chunkChild = null;
+let chunkRunning = false;
+let chunkStopped = false;
+
+function runChunkStation(id) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [CHUNK_SCRIPT, '--station', id], {
+      cwd: ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    chunkChild = child;
+    let errTail = '';
+    child.stderr.on('data', (d) => {
+      errTail = (errTail + d).slice(-500);
+    });
+    const finish = () => {
+      clearTimeout(killTimer);
+      if (chunkChild === child) chunkChild = null;
+      resolve();
+    };
+    const killTimer = setTimeout(() => child.kill('SIGKILL'), CHUNK_TIMEOUT_MS);
+    child.on('error', (err) => {
+      console.log(`[chunks] ${id}: spawn: ${err.message}`);
+      finish();
+    });
+    child.on('exit', (code, sig) => {
+      if (code !== 0) {
+        console.log(`[chunks] ${id}: exited ${sig ?? code}: ${errTail.trim()}`);
+      }
+      finish();
+    });
+  });
+}
+
+async function chunkJob() {
+  if (chunkRunning || chunkStopped) return; // overran a tick — skip, don't queue
+  chunkRunning = true;
+  try {
+    for (const station of stations) {
+      if (chunkStopped) break;
+      await runChunkStation(station.id);
+    }
+  } finally {
+    chunkRunning = false;
+  }
+}
+
+const chunkTimer = setInterval(chunkJob, CHUNK_INTERVAL_MS);
+chunkJob(); // first pass at boot — don't make the user wait a full interval
+
 // initRecorder promises resolve only after each mkdir (IO) completes — the
 // classifier chain can win the microtask race against them, so backfill must
 // wait for the recorders to register before scanning the buffer.
@@ -685,6 +756,9 @@ initClassifier().then(async () => {
 function shutdown() {
   console.log('shutting down...');
   clearInterval(reaperTimer);
+  chunkStopped = true; // stop the chain before it spawns the next station
+  clearInterval(chunkTimer);
+  if (chunkChild) chunkChild.kill('SIGTERM');
   for (const rec of recs.values()) {
     rec.stopWanted = true;
     clearTimeout(rec.restartTimer);
