@@ -220,8 +220,8 @@ prints top classes + verdict).
   the chunk under the playhead is highlighted while playing, and each row's
   duration bar is proportional to the chunk's length. Chunks with a
   transcript get a second row under them (two-line clamp, click to expand;
-  the open state survives the 5 s re-render) and the row tooltip carries an
-  excerpt
+  the open state survives the 5 s re-render); the row tooltip is the clipped
+  transcript text itself (others show the seek hint)
 - LIVE button — server-anchored jump back to the edge; lights up when within
   30 s of live
 - Deep links: `/?station=<id>` auto-selects a station

@@ -255,9 +255,10 @@ function renderChunks() {
   for (const c of chunks) {
     const tr = document.createElement('tr');
     tr.tabIndex = 0;
-    tr.title = `Пусни от ${clockSec(c.start)}`;
+    // Tooltip: the clipped transcript when the chunk has one (the full text
+    // never reaches the browser), else the seek hint.
     const excerpt = textExcerpt(c);
-    if (excerpt) tr.title += ` · ${excerpt}`;
+    tr.title = excerpt ?? `Пусни от ${clockSec(c.start)}`;
     const start = document.createElement('td');
     start.textContent = clockSec(c.start);
     const end = document.createElement('td');

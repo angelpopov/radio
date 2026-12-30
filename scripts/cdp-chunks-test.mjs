@@ -1,10 +1,10 @@
 // CDP chunk-table test: the chunk rows come from /api/stations/:id/chunks
-// (serverChunks — slim {start, end, kind, text?} payload), the row titles
-// carry a transcript excerpt, a row click seeks to the chunk start, and
-// chunks with text get a transcript row under them (two-line clamp, click
-// expands, state survives the 5 s re-render). Station defaults to bbc; pass
-// one with transcribed chunks as argv[2] to exercise the transcript
-// assertions.
+// (serverChunks — slim {start, end, kind, text?} payload), a texted row's
+// tooltip is the clipped text itself (others get the seek hint), a row click
+// seeks to the chunk start, and chunks with text get a transcript row under
+// them (two-line clamp, click expands, state survives the 5 s re-render).
+// Station defaults to bbc; pass one with transcribed chunks as argv[2] to
+// exercise the transcript assertions.
 import { spawn } from 'node:child_process';
 
 const PORT = 9225;
@@ -63,6 +63,11 @@ const state = JSON.parse(await evalJs(`JSON.stringify({
   textedChunks: serverChunks.filter(c => typeof c.text === 'string' && c.text.trim()).length,
   tableHidden: chunksWrap.hidden,
   rowTitles: [...document.querySelectorAll('#chunks-body tr:not(.chunk-transcript)')].slice(0, 3).map(tr => tr.title),
+  titleOk: [...document.querySelectorAll('#chunks-body tr:not(.chunk-transcript)')]
+    .every((tr, i) => {
+      const tx = typeof serverChunks[i].text === 'string' ? serverChunks[i].text.trim() : '';
+      return tx ? tr.title === tx : tr.title.startsWith('Пусни от ');
+    }),
   kinds: [...new Set(serverChunks.map(c => c.kind))].sort(),
   firstRowStart: document.querySelector('#chunks-body tr td')?.textContent ?? null,
   chunkFirstStart: serverChunks[0]
@@ -81,7 +86,7 @@ check('segments fetched', state.segs > 100, `${state.segs} segs`);
 check('server chunks fetched', state.serverChunks > 5, `${state.serverChunks} chunks`);
 check('rows rendered from server chunks', state.rows === state.serverChunks, `${state.rows} rows vs ${state.serverChunks} chunks`);
 check('table visible', !state.tableHidden);
-check('row title has start time', /Пусни от \d/.test(state.rowTitles[0] ?? ''), state.rowTitles[0]);
+check('row titles (clipped text or seek hint)', state.titleOk);
 check('kinds present', state.kinds.length >= 1, state.kinds.join(','));
 check('first row matches chunk start', state.firstRowStart === state.chunkFirstStart, `${state.firstRowStart} vs ${state.chunkFirstStart}`);
 check('slim payload (no seqs/scores)', state.slimPayload);
@@ -123,7 +128,12 @@ const seek = JSON.parse(await evalJs(`(async () => {
   const idx = chunkRows.findIndex(r => r.tr === mid);
   const target = chunksCache[idx];
   mid.click();
-  await new Promise(r => setTimeout(r, 1500));
+  // hls.js resolves the seek asynchronously (currentWallTime() can sit at 0
+  // mid-resolve) — poll until it lands rather than trusting a fixed wait.
+  for (let i = 0; i < 20 &&
+      !(currentWallTime() && Math.abs(currentWallTime() - target.start) < 30); i++) {
+    await new Promise(r => setTimeout(r, 500));
+  }
   return JSON.stringify({
     idx, targetStart: target.start, targetKind: target.kind,
     playing: !audio.paused,
