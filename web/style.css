@@ -288,6 +288,45 @@ html, body {
   pointer-events: none;
 }
 
+#tl-labels {
+  position: relative;
+  height: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+#tl-labels .band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+
+#tl-labels .band.speech { background: #e8a33d; }
+#tl-labels .band.music { background: #4d9de0; }
+#tl-labels .band.other { background: #565b66; }
+
+#tl-legend {
+  display: flex;
+  gap: 14px;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+#tl-legend .sw {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
+#tl-legend .sw.speech { background: #e8a33d; }
+#tl-legend .sw.music { background: #4d9de0; }
+#tl-legend .sw.other { background: #565b66; }
+
 #tl-times {
   display: flex;
   justify-content: space-between;

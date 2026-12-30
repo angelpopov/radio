@@ -23,15 +23,18 @@ const tlCursor = $('#tl-cursor');
 const tlCursorTime = $('#tl-cursor-time');
 const tlLeft = $('#tl-left');
 const tlRight = $('#tl-right');
+const tlLabels = $('#tl-labels');
 const volume = $('#volume');
 
 let hls = null;
 let selectedId = null;
 let stationsCache = [];
 let win = { from: 0, to: 0, liveAt: 0, segments: [] }; // epoch seconds
+let labelsCache = []; // [{seq, start, end, kind}] epoch seconds
 let dragging = false;
 let pollStationsTimer = null;
 let pollSegmentsTimer = null;
+let pollLabelsTimer = null;
 
 // wall-clock (epoch s) that corresponds to media time 0 in the hls.js
 // timeline; derived from the first fragment's program date time.
@@ -137,6 +140,48 @@ async function loadSegments() {
     }
   } catch {
     /* transient */
+  }
+}
+
+// --------------------------------------------------------------- labels ----
+
+const KIND_BG = { speech: 'реч', music: 'музика', other: 'друго' };
+
+async function loadLabels() {
+  if (!selectedId) return;
+  try {
+    const res = await fetch(`/api/stations/${selectedId}/labels`);
+    const data = await res.json();
+    labelsCache = data.labels ?? [];
+    drawLabels();
+  } catch {
+    /* transient */
+  }
+}
+
+function drawLabels() {
+  tlLabels.innerHTML = '';
+  if (!labelsCache.length || !win.segments.length) return;
+  // merge adjacent same-kind labels into runs before drawing
+  const runs = [];
+  for (const l of labelsCache) {
+    const last = runs[runs.length - 1];
+    if (last && last.kind === l.kind && Math.abs(last.end - l.start) < 0.5) {
+      last.end = l.end;
+    } else {
+      runs.push({ ...l });
+    }
+  }
+  for (const r of runs) {
+    const a = Math.max(r.start, win.from);
+    const b = Math.min(r.end, win.to);
+    if (b <= a) continue;
+    const div = document.createElement('div');
+    div.className = 'band ' + r.kind;
+    div.style.left = posOf(a) * 100 + '%';
+    div.style.width = Math.max(0.05, (posOf(b) - posOf(a)) * 100) + '%';
+    div.title = `${clock(a)}–${clock(b)} · ${KIND_BG[r.kind] ?? r.kind}`;
+    tlLabels.appendChild(div);
   }
 }
 
@@ -381,9 +426,12 @@ async function select(id) {
   }
   wallAnchor = 0;
   win = { from: 0, to: 0, liveAt: 0, segments: [] };
+  labelsCache = [];
   drawTimeline();
+  drawLabels();
 
   await loadSegments();
+  await loadLabels();
 
   if (!win.segments.length) {
     setStage(`няма запис още за „${st?.label ?? id}“ — чакаме първите сегменти…`);
@@ -480,6 +528,7 @@ audio.addEventListener('pause', () => {
 function startPolling() {
   pollStationsTimer = setInterval(loadStations, 5000);
   pollSegmentsTimer = setInterval(loadSegments, 5000);
+  pollLabelsTimer = setInterval(loadLabels, 5000);
 }
 
 // -------------------------------------------------------------------- start --

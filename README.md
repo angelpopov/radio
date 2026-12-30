@@ -38,6 +38,8 @@ nohup setsid node server.js >> server.log 2>&1 & disown
 | `segmentSec`   | `10`     | MPEG-TS segment length               |
 | `bufferDir`    | `buffer` | Where segments are written           |
 | `webDir`       | `web`    | Static files (UI + vendored hls.js)  |
+| `modelDir`     | `models` | YAMNet model + class map             |
+| `labelWorkers` | `2`      | Parallel speech/music classifiers    |
 
 ### `stations.json`
 
@@ -52,12 +54,16 @@ BBC, Радио 1, Радио Фокус.
 
 ```
 ffmpeg -i <stream url> -c copy -f segment -segment_format mpegts \
-       -segment_time 10 -reset_timestamps 1 buffer/<id>/seg_%06d.ts
+       -segment_time 10 -reset_timestamps 1 \
+       -segment_start_number <epoch%100000> buffer/<id>/seg_%06d.ts
 ```
 
 On exit the supervisor restarts it with exponential backoff (1 s → 30 s cap,
 reset after 2 min of uptime), so stream drops and 302 rotations recover on
-their own.
+their own. `-segment_start_number` matters across restarts: the muxer
+restarts numbering at 0 by default, which would overwrite survivors of the
+previous run — epoch-seconds mod 100k is always ahead of anything written in
+the last ~28 h while staying small enough for playlists.
 
 **Wall-clock mapping** — segment boundaries come from file mtimes: a segment
 *ends* when ffmpeg finished writing it and *starts* where the previous one
@@ -81,12 +87,40 @@ Notable hls.js settings in `web/app.js`:
 - `liveSyncDuration: 8` — keeps the steady-state gap to the server's live
   edge small enough for the LIVE badge's 30 s "at live" threshold.
 
+**Speech/music labeling** — every settled segment is classified by
+[YAMNet](https://www.tensorflow.org/audio/set) (AudioSet CNN, 521 classes,
+run via `onnxruntime-node`) and folded into `speech` / `music` / `other`:
+
+- Pipeline: the reaper feeds settled, unlabeled segments into a queue; two
+  workers decode each to 16 kHz mono (`ffmpeg -vn -ac 1 -ar 16000`), run
+  1 s windows at 0.24 s hop through the model, average the class scores and
+  pick the winning group. ~0.25 s of inference per 10 s segment, ≈ half a
+  core for all nine stations.
+- Result lands in a JSON sidecar (`buffer/<id>/seg_NNNNNN.json`, ~200 B)
+  with `{start, end, kind, scores}`; the reaper deletes sidecars alongside
+  their segments, and the UI draws them as a colored band under the
+  timeline. Failed segments retry up to 3× then stay unlabeled (grey).
+- On startup everything already on disk is re-queued (backfill) — segments
+  that already have a sidecar are skipped, so restarts are cheap.
+
+Fetch the model once (gitignored, SHA-256 pinned):
+
+```sh
+./fetch-model.sh    # ~16 MB → models/yamnet.onnx + class map
+```
+
+Without the model the server logs one line and runs label-free (grey band);
+`node scripts/yamnet-test.mjs [seg.ts ...]` re-checks the pipeline against
+golden audio (defaults to the middle segment of horizont/btv/nova-news and
+prints top classes + verdict).
+
 ## HTTP API
 
 | Route                          | Description                                   |
 | ------------------------------ | --------------------------------------------- |
 | `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` |
 | `GET /api/stations/:id/segments` | `{id, from, to, liveAt, segments: [{seq, url, start, end}]}` (epoch seconds) |
+| `GET /api/stations/:id/labels` | `{id, from, to, labels: [{seq, start, end, kind}]}` — `kind` ∈ speech/music/other |
 | `GET /hls/:id/playlist.m3u8`   | Sliding playlist with PDT tags                 |
 | `GET /hls/:id/seg_NNNNNN.ts`   | Segment files                                  |
 
@@ -98,6 +132,8 @@ Notable hls.js settings in `web/app.js`:
 - Play/pause, volume
 - Draggable hour timeline with wall-clock cursor; drag to seek anywhere in
   the recorded window
+- Speech/music band under the timeline (amber = speech, blue = music,
+  grey = other/unknown), refreshed with the 5 s poll
 - LIVE button — server-anchored jump back to the edge; lights up when within
   30 s of live
 - Deep links: `/?station=<id>` auto-selects a station

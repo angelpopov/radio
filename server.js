@@ -3,9 +3,12 @@
 // For every station in stations.json, a supervised ffmpeg process records the
 // live stream into fixed-length MPEG-TS segments (copy, no transcoding).
 // A reaper deletes segments older than the retention window (1 h by default).
-// An HTTP server exposes:
+// Each settled segment is classified speech/music/other by YAMNet (ONNX) and
+// the label lands in a JSON sidecar next to the segment, so the UI can draw a
+// content band under the timeline. An HTTP server exposes:
 //   GET /api/stations                    - list + live status of every station
 //   GET /api/stations/:id/segments       - the recorded window (for the timeline)
+//   GET /api/stations/:id/labels         - speech/music bands (sidecar scan)
 //   GET /hls/:id/playlist.m3u8           - sliding playlist over the window
 //   GET /hls/:id/seg_NNNNNN.ts           - the segments themselves
 //   /...                                 - the web UI
@@ -34,6 +37,18 @@ const SETTLE_MS = 2000; // segment untouched this long counts as complete
 const REAPER_INTERVAL_MS = 15_000;
 
 const SEG_NAME = /^seg_(\d+)\.ts$/;
+const SEG_JSON = /^seg_(\d+)\.json$/;
+
+const sidecarOf = (tsName) => tsName.replace(/\.ts$/, '.json');
+
+// classifier tuning
+const MODEL_DIR = path.join(ROOT, config.modelDir ?? 'models');
+const LABEL_WORKERS = config.labelWorkers ?? 2;
+const LABEL_RETRIES = 3;
+const SR = 16000; // YAMNet sample rate
+const YW = 16000; // 1 s input window
+const YH = 3840; // 0.24 s hop between windows
+const MAX_WINDOWS = 1500; // ~6 min of audio per segment, then subsample
 
 function log(rec, msg) {
   const ts = new Date().toISOString().slice(11, 19);
@@ -42,17 +57,24 @@ function log(rec, msg) {
 
 // ---------------------------------------------------------------- segments --
 
+// Returns { segs, labeled }: segs sorted by seq, labeled = set of seq numbers
+// that already have a sidecar (i.e. a classification on disk).
 async function listSegments(rec) {
   let entries;
   try {
     entries = await fsp.readdir(rec.dir);
   } catch {
-    return [];
+    return { segs: [], labeled: new Set() };
   }
   const segs = [];
+  const labeled = new Set();
   for (const name of entries) {
     const m = SEG_NAME.exec(name);
-    if (!m) continue;
+    if (!m) {
+      const j = SEG_JSON.exec(name);
+      if (j) labeled.add(Number(j[1]));
+      continue;
+    }
     let st;
     try {
       st = await fsp.stat(path.join(rec.dir, name));
@@ -62,7 +84,7 @@ async function listSegments(rec) {
     segs.push({ name, seq: Number(m[1]), size: st.size, mtime: st.mtimeMs });
   }
   segs.sort((a, b) => a.seq - b.seq);
-  return segs;
+  return { segs, labeled };
 }
 
 // Wall-clock boundaries per segment. `end` = mtime (when ffmpeg closed it),
@@ -119,6 +141,11 @@ function spawnFfmpeg(rec) {
     '-segment_format', 'mpegts',
     '-segment_time', String(SEGMENT),
     '-reset_timestamps', '1',
+    // The segment muxer restarts numbering at 0 on every ffmpeg launch, which
+    // would overwrite survivors of the previous run (and confuse the reaper /
+    // label sidecars). Start from epoch-seconds mod 100k: always ahead of any
+    // segment written in the last 100k s, tiny enough for playlists/UI.
+    '-segment_start_number', String(Math.floor(Date.now() / 1000) % 100000),
     path.join(rec.dir, 'seg_%06d.ts'),
   ];
 
@@ -189,23 +216,255 @@ async function initRecorder(station, delayMs) {
   rec.restartTimer = setTimeout(() => spawnFfmpeg(rec), delayMs);
 }
 
-// ------------------------------------------------- reaper + recorded span ---
+// ----------------------------------------------------------------- reaper --
+// also feeds the classification queue and cleans sidecars
 
 async function reap(rec) {
   const now = Date.now();
-  const segs = await listSegments(rec);
+  const { segs, labeled } = await listSegments(rec);
   const cutoff = now - (RETENTION + 2 * SEGMENT) * 1000;
   for (const s of segs) {
     if (s.mtime < cutoff) {
       await fsp.unlink(path.join(rec.dir, s.name)).catch(() => {});
+      await fsp.unlink(path.join(rec.dir, sidecarOf(s.name))).catch(() => {});
     }
   }
   // recorded span = first settled segment start .. last settled segment end
   const settled = settledInWindow(segmentBounds(segs), now);
   rec.recordedSec =
     settled.length > 0
-      ? Math.min(RETENTION, (settled[settled.length - 1].end - settled[0].start) / 1000)
+      ? Math.min(RETENTION, Math.max(0, (settled[settled.length - 1].end - settled[0].start) / 1000))
       : 0;
+  if (classifier) {
+    for (const s of settled) enqueueSegment(rec, s, labeled);
+  }
+}
+
+// ------------------------------------------------------------ classifier ---
+//
+// YAMNet (AudioSet CNN, 521 classes) via onnxruntime-node. Each 10 s segment
+// is decoded to 16 kHz mono PCM and run through 1 s windows at 0.24 s hop;
+// the per-class scores are averaged and folded into three groups.
+
+// AudioSet class grouping: explicit speech names first, then music keywords,
+// everything else (silence, noise, jingles, animals, …) is "other".
+const SPEECH_RE =
+  /^(Speech|Child speech|Conversation|Narration|Monologue|Speech synthesizer|Shout|Children shouting|Whispering|Hubbub, speech|Male speech|Female speech|Lecture|Speech\b)/;
+const MUSIC_KW = [
+  'music', 'musical', 'singing', 'song', 'rapping', 'hip hop', 'rock', 'metal',
+  'punk', 'jazz', 'disco', 'funk', 'reggae', 'country', 'swing music', 'blues',
+  'soul', 'folk', 'opera', 'classical', 'techno', 'trance', 'house music',
+  'salsa', 'bluegrass', 'gospel', 'carnatic', 'bollywood', 'ambient', 'new-age',
+  'electronica', 'dance music', 'a capella', 'beatbox', 'yodel', 'karaoke',
+  'vocal', 'instrument', 'guitar', 'piano', 'drum', 'trumpet', 'saxophone',
+  'violin', 'cello', 'flute', 'organ', 'accordion', 'harp', 'banjo', 'ukulele',
+  'sitar', 'tuba', 'trombone', 'clarinet', 'harmonica', 'vibraphone',
+  'bagpipes', 'xylophone', 'marimba', 'bowed string', 'plucked string', 'brass',
+  'wind instrument', 'keyboard (musical)', 'synthesizer', 'chorus',
+];
+const MUSIC_NOT = /vocalization|bird song|bird call/;
+
+function buildGroups(names) {
+  const speech = [];
+  const music = [];
+  const other = [];
+  names.forEach((name, i) => {
+    if (name == null) other.push(i);
+    else if (SPEECH_RE.test(name)) speech.push(i);
+    else if (!MUSIC_NOT.test(name) && MUSIC_KW.some((k) => name.toLowerCase().includes(k)))
+      music.push(i);
+    else other.push(i);
+  });
+  return { speech, music, other };
+}
+
+let classifier = null; // { ort, session, groups, n }
+
+async function initClassifier() {
+  let mapText;
+  try {
+    mapText = await fsp.readFile(path.join(MODEL_DIR, 'yamnet_class_map.csv'), 'utf8');
+  } catch {
+    console.log('[classifier] disabled: class map missing (run ./fetch-model.sh)');
+    return;
+  }
+  const names = [];
+  for (const line of mapText.split('\n').slice(1)) {
+    const t = line.trim();
+    if (!t) continue;
+    const m = /^(\d+),([^,]+),([\s\S]+)$/.exec(t);
+    if (!m) continue;
+    names[Number(m[1])] = m[3].replace(/^"|"$/g, '');
+  }
+  try {
+    const ort = await import('onnxruntime-node');
+    const session = await ort.InferenceSession.create(path.join(MODEL_DIR, 'yamnet.onnx'));
+    classifier = { ort, session, groups: buildGroups(names), n: names.length };
+    const g = classifier.groups;
+    console.log(
+      `[classifier] yamnet ready: ${g.speech.length} speech / ${g.music.length} music / ${g.other.length} other classes`
+    );
+  } catch (err) {
+    console.log(`[classifier] disabled: ${err.message}`);
+  }
+}
+
+// Decode a segment file to 16 kHz mono float PCM via ffmpeg.
+function decodePcm(file) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-i', file,
+       '-vn', '-ac', '1', '-ar', String(SR), '-f', 's16le', 'pipe:1'],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    const chunks = [];
+    let total = 0;
+    let errTail = '';
+    const MAX = 96 * 1024 * 1024; // ~50 min of 16 kHz mono s16
+    child.stdout.on('data', (d) => {
+      if (total + d.length > MAX) {
+        chunks.length = 0;
+        chunks.push(d.subarray(0, Math.max(0, MAX - total)));
+        total = MAX;
+        child.kill('SIGKILL');
+      } else {
+        chunks.push(d);
+        total += d.length;
+      }
+    });
+    child.stderr.on('data', (d) => {
+      errTail = (errTail + d).slice(-500);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0 && code !== null) {
+        return reject(new Error(`ffmpeg exited ${code}: ${errTail.trim()}`));
+      }
+      const buf = Buffer.concat(chunks);
+      const n = Math.floor(buf.length / 2);
+      const pcm = new Float32Array(n);
+      for (let i = 0; i < n; i++) pcm[i] = buf.readInt16LE(i * 2) / 32768;
+      resolve(pcm);
+    });
+  });
+}
+
+// Classify one segment file -> { kind, scores: [speech, music, other] }.
+async function classifyFile(file) {
+  const { ort, session, groups, n } = classifier;
+  const pcm = await decodePcm(file);
+
+  const offsets = [];
+  for (let off = 0; off + YW <= pcm.length; off += YH) offsets.push(off);
+  if (offsets.length === 0) offsets.push(0); // sub-second segment: zero-pad
+  const stride = Math.max(1, Math.ceil(offsets.length / MAX_WINDOWS));
+
+  const acc = new Float64Array(n);
+  let wins = 0;
+  for (let i = 0; i < offsets.length; i += stride) {
+    const off = offsets[i];
+    const win = new Float32Array(YW);
+    win.set(pcm.subarray(off, Math.min(pcm.length, off + YW)));
+    const out = await session.run({ waveform: new ort.Tensor('float32', win, [YW]) });
+    const scores = out[session.outputNames[0]];
+    const dims = scores.dims;
+    const rows = dims.length > 1 ? dims[0] : 1;
+    const per = dims.length > 1 ? dims[1] : dims[0];
+    for (let w = 0; w < rows; w++) {
+      for (let c = 0; c < per && c < n; c++) acc[c] += scores.data[w * per + c];
+    }
+    wins += rows;
+  }
+
+  const inv = 1 / Math.max(1, wins);
+  let sp = 0;
+  let mu = 0;
+  let total = 0;
+  for (let c = 0; c < n; c++) {
+    acc[c] *= inv;
+    total += acc[c];
+  }
+  for (const c of groups.speech) sp += acc[c];
+  for (const c of groups.music) mu += acc[c];
+  const ot = Math.max(0, total - sp - mu);
+
+  const kind = sp >= mu && sp >= ot ? 'speech' : mu >= ot ? 'music' : 'other';
+  return { kind, scores: [sp, mu, ot].map((v) => +v.toFixed(3)) };
+}
+
+// ---------------------------------------------------------- label pipeline --
+
+const labelQueue = [];
+const labelQueued = new Set();
+const labelAttempts = new Map();
+
+const queueKey = (rec, name) => `${rec.station.id}/${name}`;
+
+function enqueueSegment(rec, seg, labeledSeqs) {
+  if (labeledSeqs.has(seg.seq)) return;
+  const key = queueKey(rec, seg.name);
+  if (labelQueued.has(key)) return;
+  labelQueued.add(key);
+  labelQueue.push({ rec, seg });
+}
+
+async function labelLoop() {
+  for (;;) {
+    const item = labelQueue.shift();
+    if (!item) {
+      await new Promise((r) => setTimeout(r, 1000));
+      continue;
+    }
+    const { rec, seg } = item;
+    const key = queueKey(rec, seg.name);
+    labelQueued.delete(key);
+    const tsPath = path.join(rec.dir, seg.name);
+    try {
+      await fsp.access(tsPath); // segment reaped while queued?
+      const { kind, scores } = await classifyFile(tsPath);
+      await fsp.writeFile(
+        path.join(rec.dir, sidecarOf(seg.name)),
+        JSON.stringify({ start: seg.start / 1000, end: seg.end / 1000, kind, scores })
+      );
+      labelAttempts.delete(key);
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        labelAttempts.delete(key); // reaped — nothing to do
+      } else {
+        const n = (labelAttempts.get(key) ?? 0) + 1;
+        if (n <= LABEL_RETRIES) {
+          labelAttempts.set(key, n);
+          labelQueued.add(key);
+          labelQueue.push(item);
+        } else {
+          labelAttempts.delete(key);
+          console.log(
+            `[classifier] ${rec.station.label} ${seg.name}: failed after ${n} tries: ${err.message}`
+          );
+        }
+      }
+    }
+  }
+}
+
+// Queue everything already on disk at startup (the timeline fills left to
+// right; sidecars make restarts cheap — labeled segments are never re-run).
+async function backfillLabels() {
+  if (!classifier) return;
+  const now = Date.now();
+  let total = 0;
+  for (const rec of recs.values()) {
+    const { segs, labeled } = await listSegments(rec);
+    let n = 0;
+    for (const s of settledInWindow(segmentBounds(segs), now)) {
+      enqueueSegment(rec, s, labeled);
+      n++;
+    }
+    total += n;
+    console.log(`[classifier] backfill ${rec.station.id}: ${segs.length} segs, ${n} queued`);
+  }
+  console.log(`[classifier] backfill done: ${total} segments queued`);
 }
 
 // --------------------------------------------------------------------- http --
@@ -293,7 +552,8 @@ async function handle(req, res) {
     const rec = recs.get(decodeURIComponent(m[1]));
     if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
     const now = Date.now();
-    const bounds = settledInWindow(segmentBounds(await listSegments(rec)), now);
+    const { segs } = await listSegments(rec);
+    const bounds = settledInWindow(segmentBounds(segs), now);
     return sendJSON(res, {
       id: rec.station.id,
       from: (now - RETENTION * 1000) / 1000,
@@ -308,11 +568,51 @@ async function handle(req, res) {
     });
   }
 
+  // GET /api/stations/:id/labels
+  if ((m = /^\/api\/stations\/([^/]+)\/labels$/.exec(p))) {
+    const rec = recs.get(decodeURIComponent(m[1]));
+    if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
+    const now = Date.now();
+    const from = now - RETENTION * 1000;
+    const labels = [];
+    let entries = [];
+    try {
+      entries = await fsp.readdir(rec.dir);
+    } catch {
+      /* no buffer dir yet */
+    }
+    for (const name of entries) {
+      const jm = SEG_JSON.exec(name);
+      if (!jm) continue;
+      let obj;
+      try {
+        obj = JSON.parse(await fsp.readFile(path.join(rec.dir, name), 'utf8'));
+      } catch {
+        continue; // mid-write or corrupt — skip until next poll
+      }
+      if (typeof obj.end !== 'number' || obj.end * 1000 < from) continue;
+      labels.push({
+        seq: Number(jm[1]),
+        start: obj.start,
+        end: obj.end,
+        kind: obj.kind === 'speech' || obj.kind === 'music' ? obj.kind : 'other',
+      });
+    }
+    labels.sort((a, b) => a.start - b.start);
+    return sendJSON(res, {
+      id: rec.station.id,
+      from: from / 1000,
+      to: now / 1000,
+      labels,
+    });
+  }
+
   // GET /hls/:id/playlist.m3u8
   if ((m = /^\/hls\/([^/]+)\/playlist\.m3u8$/.exec(p))) {
     const rec = recs.get(decodeURIComponent(m[1]));
     if (!rec) return sendText(res, 'unknown station', 'text/plain', 404);
-    const bounds = segmentBounds(await listSegments(rec));
+    const { segs } = await listSegments(rec);
+    const bounds = segmentBounds(segs);
     return sendText(res, buildPlaylist(bounds, Date.now()), 'application/vnd.apple.mpegurl');
   }
 
@@ -358,13 +658,22 @@ server.listen(PORT, () => {
   console.log(`retention ${RETENTION}s, segment ${SEGMENT}s, ${stations.length} stations`);
 });
 
-stations.forEach((station, i) => {
-  initRecorder(station, i * 400).catch((err) => console.error(`[init] ${station.id}:`, err));
-});
-
 const reaperTimer = setInterval(() => {
   for (const rec of recs.values()) reap(rec).catch(() => {});
 }, REAPER_INTERVAL_MS);
+
+// initRecorder promises resolve only after each mkdir (IO) completes — the
+// classifier chain can win the microtask race against them, so backfill must
+// wait for the recorders to register before scanning the buffer.
+const recorderInits = stations.map((station, i) =>
+  initRecorder(station, i * 400).catch((err) => console.error(`[init] ${station.id}:`, err))
+);
+
+initClassifier().then(async () => {
+  for (let i = 0; i < LABEL_WORKERS; i++) labelLoop();
+  await Promise.allSettled(recorderInits);
+  await backfillLabels().catch((err) => console.error('[classifier] backfill:', err));
+});
 
 function shutdown() {
   console.log('shutting down...');
