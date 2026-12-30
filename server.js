@@ -73,10 +73,15 @@ function buildPlaylist(bounds, now) {
   const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
   if (use.length > 0) {
     lines.push(`#EXT-X-TARGETDURATION:${SEGMENT}`);
-    // MEDIA-SEQUENCE is nominal: with eras interleaved in seq space the
-    // smallest seq in the window can be ancient. hls.js only uses it to
-    // number fragments; the URI and PDT carry the real identity.
-    lines.push('#EXT-X-MEDIA-SEQUENCE:0');
+    // MEDIA-SEQUENCE must track the window head. hls.js numbers fragments as
+    // MS + index, and mergeDetails diffs old vs new fragments by SN — with a
+    // frozen MS every slide re-keys the same SNs onto different URIs, which
+    // raises a playlist parsing error per update (escalated to fatal by the
+    // single-level error controller) and starves fragment scheduling.
+    // Within an ffmpeg era disk seqs are contiguous, so MS advances by one
+    // per slide; an era restart jumps it — the DISCONTINUITY tag covers the
+    // timeline and the player recovers from the one mismatched slide.
+    lines.push(`#EXT-X-MEDIA-SEQUENCE:${use[0].seq}`);
     let prev = null;
     for (const s of use) {
       // A seq jump means a new ffmpeg run: its stream timestamps restarted,

@@ -204,12 +204,16 @@ async function loadLabels() {
 
 // Merge consecutive same-kind labels into content chunks. Boundary jitter
 // between segments (and the ~1 s overlaps after a clock step) is under 1.5 s;
-// larger holes stay separate chunks.
+// a kind flip starts a new chunk. No gap check between same-kind labels:
+// across a recorder restart the two eras' bounds are anchored independently
+// (per-run mtime + NTP drift), so the wall-clock hole between them is
+// downtime noise, not a content boundary — same kind either side sticks.
+// Same rule as the chunk builder's mergeSameKind pass.
 function groupChunks(labels) {
   const chunks = [];
   for (const l of labels) {
     const last = chunks[chunks.length - 1];
-    if (last && last.kind === l.kind && l.start <= last.end + 1.5) {
+    if (last && last.kind === l.kind) {
       last.end = Math.max(last.end, l.end);
     } else {
       chunks.push({ start: l.start, end: l.end, kind: l.kind });
@@ -701,8 +705,11 @@ async function select(id) {
     // Without this, hls.js snaps the playhead back to the live edge whenever
     // it falls more than liveMaxLatencyDurationCount * targetduration (30 s)
     // behind — which would undo every DVR seek. The LIVE button is the way
-    // back to the edge.
-    liveMaxLatencyDuration: 7200,
+    // back to the edge. 14400 = retentionSec: the grace must span the whole
+    // DVR grid, or every row older than 2 h gets yanked to the live edge
+    // on click (synchronizeToLiveEdge, "too far from the end of live
+    // sliding playlist").
+    liveMaxLatencyDuration: 14400,
     backBufferLength: 600,
     manifestLoadingTimeOut: 10000,
   });

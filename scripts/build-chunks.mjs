@@ -97,6 +97,31 @@ function absorbShort(runs) {
   }
 }
 
+// absorbShort stretches a neighbour over a folded short run but never looks
+// at what the stretched run now touches: a passage interrupted by a few
+// 10 s jingle labels comes back as several adjacent same-kind chunks. And
+// groupRuns splits on gaps > GAP_SEC — which after a recorder restart is the
+// downtime hole plus per-run mtime anchoring: segmentBounds anchors each run
+// at its own last settled segment, so the wall-clock distance between two
+// eras means nothing (an NTP step skews it further). Two same-kind runs
+// either side of such a hole are one passage with a gap in it — stick them
+// together regardless of the gap; only a kind flip is a real boundary.
+// Merging only ever grows runs, so absorbShort's fixed point stays fixed —
+// one pass is enough.
+function mergeSameKind(runs) {
+  const out = [];
+  for (const r of runs) {
+    const last = out[out.length - 1];
+    if (last && last.kind === r.kind) {
+      last.end = Math.max(last.end, r.end);
+      last.items.push(...r.items);
+    } else {
+      out.push(r);
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- build --
 
 async function readLabels(dir, boundBySeq, fromSec) {
@@ -153,7 +178,7 @@ async function buildStation(station, index) {
   });
 
   const items = await readLabels(dir, boundBySeq, from / 1000);
-  const runs = absorbShort(groupRuns(items));
+  const runs = mergeSameKind(absorbShort(groupRuns(items)));
 
   const chunks = runs.map((r) => {
     r.items.sort((a, b) => a.start - b.start || a.seq - b.seq);

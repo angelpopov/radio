@@ -136,6 +136,12 @@ chunks, one file per chunk in `buffer/<id>/chunks/chunk_<round(start)>.json`:
   coverage has no holes; `other` chunks are emitted like any kind. An
   absorbed run makes its chunk "mixed" — the chunk `kind` is the neighbour's,
   the per-segment truth stays in `kinds`/`scores`.
+- After absorption, same-kind neighbours are merged again, with no gap check:
+  stretching a neighbour over a folded stub can leave two same-kind runs
+  back-to-back (a passage split by 10 s jingle labels), and after a recorder
+  restart the two eras' bounds are anchored independently — the wall-clock
+  distance between them is downtime plus anchoring/NTP noise, not a content
+  boundary. Same kind either side of a hole is one passage.
 - Writes are atomic (`.tmp` + rename) and **write-then-prune**: every chunk
   is rewritten first, untouched leftovers are deleted after, so a pass killed
   mid-run can never empty the directory. Unchanged chunks aren't rewritten
