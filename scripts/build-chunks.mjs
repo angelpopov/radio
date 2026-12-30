@@ -180,6 +180,11 @@ function run(cmd, args, timeoutMs) {
     const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
+    // String decoding per data event — raw Buffer concat decodes each event
+    // on its own, so a multi-byte char (Cyrillic) split across events would
+    // turn into U+FFFD.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => (stdout += d));
     child.stderr.on('data', (d) => (stderr += d));
     const timer = timeoutMs ? setTimeout(() => child.kill('SIGKILL'), timeoutMs) : null;
@@ -215,12 +220,18 @@ async function chunkWav(station, seqs, tmpDir) {
     lines.push(`file '${file}'`);
   }
   const list = path.join(tmpDir, `${station.id}.txt`);
-  const wav = path.join(tmpDir, `${station.id}.wav`);
+  // Unique per chunk: the tmpDir is shared by the whole STT pass. And ffmpeg
+  // needs -y — without it, an existing output file triggers the overwrite
+  // prompt, the ignored stdin answers EOF, and ffmpeg exits 0 *without
+  // writing*: the previous chunk's WAV survives and every later chunk in the
+  // pass gets the previous chunk's transcript.
+  const wav = path.join(tmpDir, `${station.id}-${seqs[0]}.wav`);
   await fsp.writeFile(list, `${lines.join('\n')}\n`);
   const r = await run(
     'ffmpeg',
     [
-      '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts', '-f', 'concat', '-safe', '0',
+      '-hide_banner', '-loglevel', 'error', '-y', '-fflags', '+genpts',
+      '-f', 'concat', '-safe', '0',
       '-i', list, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav,
     ],
     60_000

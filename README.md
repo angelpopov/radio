@@ -173,6 +173,11 @@ and the chain runs labels-only):
   forward across rewrites; a grown chunk drops its text and is transcribed
   again once it settles. An empty transcript is a final verdict (VAD found no
   speech), not a failure.
+- The temp dir is shared by the whole pass, so each chunk gets its own WAV
+  name and ffmpeg runs with `-y`: without it an existing output file triggers
+  the overwrite prompt, the ignored stdin answers EOF, and ffmpeg **exits 0
+  without writing** — the pass then silently re-transcribes the previous
+  chunk's WAV onto every later candidate.
 - Language → pack comes from the station's `lang` field (`bg` →
   `bg-sr-hr-bs-sl-mk`, `en` → `en-es-it-pt`).
 - Budget: `sttMaxAudioSec` (480 s) + `sttMaxChunks` (3) per station pass,
