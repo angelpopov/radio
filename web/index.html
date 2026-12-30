@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="bg">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Радио — последният час</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📻</text></svg>">
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <h1>📻 Радио</h1>
+      <ul id="station-list"></ul>
+    </aside>
+
+    <main id="main">
+      <header id="now-playing">
+        <div id="np-title">
+          <span id="np-label">Избери станция</span>
+          <span id="np-dot" class="dot"></span>
+        </div>
+        <div id="np-status">натисни станция отляво</div>
+        <div id="np-error"></div>
+      </header>
+
+      <div id="stage">
+        <div id="stage-msg"></div>
+      </div>
+
+      <footer id="player-bar">
+        <button id="btn-play" title="Пусни / пауза" disabled>
+          <svg viewBox="0 0 24 24" width="22" height="22"><path id="icon-play" d="M8 5v14l11-7z" fill="currentColor"/><g id="icon-pause" fill="currentColor" style="display:none"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></g></svg>
+        </button>
+
+        <div id="timeline-wrap">
+          <div id="timeline">
+            <div id="tl-ticks"></div>
+            <div id="tl-fill"></div>
+            <div id="tl-handle"></div>
+            <div id="tl-cursor" style="display:none"></div>
+          </div>
+          <div id="tl-times">
+            <span id="tl-left">–</span>
+            <span id="tl-cursor-time"></span>
+            <span id="tl-right">сега</span>
+          </div>
+        </div>
+
+        <button id="btn-live" title="Към живото излъчване">LIVE</button>
+
+        <div id="volume-wrap" title="Висока">
+          <svg viewBox="0 0 24 24" width="18" height="18"><path d="M3 9v6h4l5 5V4L7 9H3z" fill="currentColor"/><path d="M16 8a5 5 0 0 1 0 8" stroke="currentColor" fill="none" stroke-width="2"/></svg>
+          <input id="volume" type="range" min="0" max="1" step="0.01" value="1">
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <audio id="audio"></audio>
+
+  <script src="/hls.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

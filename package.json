@@ -1,0 +1,10 @@
+{
+  "name": "radio-player",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Time-shifted radio: records the last hour of internet radio streams and serves them with a seekable web player.",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

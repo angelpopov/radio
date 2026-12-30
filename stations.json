@@ -1,0 +1,47 @@
+[
+  {
+    "id": "horizont",
+    "label": "Хоризонт",
+    "url": "https://play.global.audio/testb.aac?dist=RADIOPLAY"
+  },
+  {
+    "id": "zorana",
+    "label": "Зорана",
+    "url": "https://radio.jump.bg/proxy/radio12/stream"
+  },
+  {
+    "id": "darik",
+    "label": "Дарик",
+    "url": "https://a12.asurahosting.com/listen/darik_radio/radio.mp3?station=darik-radio"
+  },
+  {
+    "id": "eparhiyski-glas",
+    "label": "Епархийски глас",
+    "url": "https://radio.jump.bg:2199/proxy/sofiamitropoly/live"
+  },
+  {
+    "id": "btv",
+    "label": "bTV",
+    "url": "https://cdn.btv.bg/radio/btv-radio.mp3"
+  },
+  {
+    "id": "nova-news",
+    "label": "Nova News",
+    "url": "https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_NOVANEWSAAC_H.aac"
+  },
+  {
+    "id": "bbc",
+    "label": "BBC",
+    "url": "https://stream.live.vc.bbcmedia.co.uk/bbc_world_service"
+  },
+  {
+    "id": "radio-1",
+    "label": "Радио 1",
+    "url": "https://playerservices.streamtheworld.com/api/livestream-redirect/RADIO_1AAC_H.aac?dist=WEBSITEBG"
+  },
+  {
+    "id": "radio-fokus",
+    "label": "Радио Фокус",
+    "url": "https://focusradio.dataserv.cc/1"
+  }
+]
