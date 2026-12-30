@@ -57,8 +57,11 @@ function log(rec, msg) {
 
 // ---------------------------------------------------------------- segments --
 
-// Returns { segs, labeled }: segs sorted by seq, labeled = set of seq numbers
-// that already have a sidecar (i.e. a classification on disk).
+// Returns { segs, labeled }: segs sorted by mtime (write order), labeled =
+// set of seq numbers that already have a sidecar (i.e. a classification on
+// disk). Sorted by mtime, not seq: a recorder restart renumbers from
+// epoch-seconds mod 100k, so eras interleave in seq space — but wall-clock
+// order is what the playlist, hls.js and the DVR all care about.
 async function listSegments(rec) {
   let entries;
   try {
@@ -83,19 +86,21 @@ async function listSegments(rec) {
     }
     segs.push({ name, seq: Number(m[1]), size: st.size, mtime: st.mtimeMs });
   }
-  segs.sort((a, b) => a.seq - b.seq);
+  segs.sort((a, b) => a.mtime - b.mtime || a.seq - b.seq);
   return { segs, labeled };
 }
 
 // Wall-clock boundaries per segment. `end` = mtime (when ffmpeg closed it),
-// `start` = mtime of the previous segment (segments are written back-to-back).
-// A stream outage shows up as one long segment covering the gap, which keeps
-// the playlist continuous.
+// `start` = end − SEGMENT (nominal). Chaining start = previous mtime used to
+// stretch one segment over a whole recording gap, but with eras interleaved
+// in seq space that produced 4-minute EXTINFs and backwards PDT jumps —
+// hls.js stalls on them mid-DVR. Nominal bounds keep every segment a clean
+// ~10 s; holes between eras simply drop out of the timeline.
 function segmentBounds(segs) {
-  return segs.map((s, i) => {
+  return segs.map((s) => {
     const end = s.mtime;
-    const start = i === 0 ? end - SEGMENT * 1000 : segs[i - 1].mtime;
-    return { ...s, start, end, dur: Math.max(0.25, (end - start) / 1000) };
+    const start = end - SEGMENT * 1000;
+    return { ...s, start, end, dur: SEGMENT };
   });
 }
 
@@ -110,9 +115,11 @@ function buildPlaylist(bounds, now) {
   const use = settledInWindow(bounds, now);
   const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
   if (use.length > 0) {
-    const maxDur = Math.max(...use.map((s) => s.dur));
-    lines.push(`#EXT-X-TARGETDURATION:${Math.ceil(maxDur)}`);
-    lines.push(`#EXT-X-MEDIA-SEQUENCE:${use[0].seq}`);
+    lines.push(`#EXT-X-TARGETDURATION:${SEGMENT}`);
+    // MEDIA-SEQUENCE is nominal: with eras interleaved in seq space the
+    // smallest seq in the window can be ancient. hls.js only uses it to
+    // number fragments; the URI and PDT carry the real identity.
+    lines.push('#EXT-X-MEDIA-SEQUENCE:0');
     for (const s of use) {
       lines.push(`#EXT-X-PROGRAM-DATE-TIME:${new Date(s.start).toISOString()}`);
       lines.push(`#EXTINF:${s.dur.toFixed(3)},`);

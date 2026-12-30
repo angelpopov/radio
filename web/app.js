@@ -37,7 +37,10 @@ let pollSegmentsTimer = null;
 let pollLabelsTimer = null;
 
 // wall-clock (epoch s) that corresponds to media time 0 in the hls.js
-// timeline; derived from the first fragment's program date time.
+// timeline; derived from the first fragment's program date time. Fallback
+// only — currentWallTime() prefers the fragment actually under the
+// playhead, because PDT jumps between recording eras make per-fragment
+// anchors disagree with the first fragment's.
 let wallAnchor = 0;
 
 // ---------------------------------------------------------------- formatting --
@@ -221,12 +224,34 @@ function drawTimeline() {
   updateHandle();
 }
 
+// wall-clock (epoch s) of the fragment under the playhead, or null when the
+// playhead sits outside the known fragment list (e.g. buffered ahead while
+// level details still describe an older playlist).
+function playheadAnchor() {
+  const v = audio;
+  const frags = currentDetails()?.fragments ?? [];
+  for (const f of frags) {
+    if (
+      Number.isFinite(f.programDateTime) &&
+      v.currentTime >= f.start &&
+      v.currentTime < f.start + f.duration
+    ) {
+      return f.programDateTime / 1000 - f.start;
+    }
+  }
+  return null;
+}
+
 function currentWallTime() {
   const v = audio;
   // Media-timeline coordinate: fragment.programDateTime anchors media time 0
-  // to wall clock via wallAnchor. (Epoch-anchored timelines report > 1e9.)
+  // to wall clock. (Epoch-anchored timelines report > 1e9.) Prefer the
+  // fragment actually containing the playhead: after a DVR seek (or across a
+  // PDT discontinuity between recording eras) the first fragment's anchor can
+  // be minutes off the one that matters.
   if (v.currentTime > 1e9) return v.currentTime;
-  return wallAnchor + v.currentTime;
+  const anchor = playheadAnchor();
+  return (anchor ?? wallAnchor) + v.currentTime;
 }
 
 function updateHandle() {
@@ -262,6 +287,9 @@ function rafLoop() {
 
 // wall-clock (epoch s) of media time 0, from the first fragment's PDT
 function refreshWallAnchor() {
+  // wallAnchor is the fallback for when the playhead sits outside the known
+  // fragment list: anchor it to the first fragment's PDT so media time and
+  // wall time line up at the head of the playlist.
   const frags = currentDetails()?.fragments;
   if (frags?.length && Number.isFinite(frags[0].programDateTime)) {
     wallAnchor = frags[0].programDateTime / 1000 - frags[0].start;

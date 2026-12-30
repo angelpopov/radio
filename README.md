@@ -143,9 +143,27 @@ prints top classes + verdict).
 - **Зорана** delivers audio ~5–10 s after connect (silence at stream start).
 - **Nova News** and **Радио 1** are 302 redirects to streamtheworld edges;
   the supervisor's restart-on-rotation handles address changes.
-- **BBC** has periodic daily cutouts; gaps become long segments.
+- **BBC** has periodic daily cutouts; the playlist simply has a PDT hole
+  there (segments are bounded nominally, so no stretched EXTINFs).
 - **Епархийски глас** must use the `jump.bg:2199` proxy URL — the origin
   server's TLS cert is expired.
+
+## Implementation notes
+
+- **Segment ordering is by mtime, not seq.** Every ffmpeg launch numbers
+  its segments from `epoch seconds mod 100000` (`-segment_start_number`),
+  so a restart renumbers and eras interleave in seq space. Wall-clock order
+  (mtime) is what the playlist, hls.js and the DVR care about; seq is only
+  a filename/sidecar identity.
+- **Segment bounds are nominal** (`end = mtime`, `start = end − 10 s`), not
+  chained to the previous segment's mtime. Chaining used to stretch one
+  segment over a whole recording gap — with eras interleaved that produced
+  4-minute `EXTINF`s and backwards PDT jumps, and hls.js stalled mid-DVR.
+  Holes between eras now just drop out of the timeline.
+- **The playhead's wall-clock position** is resolved from the fragment
+  actually containing `audio.currentTime`, not from the first fragment's
+  PDT — the two disagree across PDT discontinuities, which showed up as
+  the slider handle landing at the wrong spot after a DVR seek.
 
 ## Troubleshooting
 
@@ -159,6 +177,8 @@ prints top classes + verdict).
 - **Disk usage** — segments are the whole budget: bitrate × 3600 s per
   station (56–320 kbps streams → ~0.5 GB/hour total). Shrink `retentionSec`
   to trim.
-- **Headless testing** — `/tmp/opencode/cdp-test.mjs` (playback smoke) and
-  `/tmp/opencode/cdp-seek-test.mjs` (DVR seek + goLive) drive Chrome via CDP
-  and assert against the page's `audio`/`hls`/`win` globals.
+- **Headless testing** — `scripts/cdp-labels-test.mjs` (label bands + DVR
+  seek) and `scripts/cdp-stall-test.mjs` (playlist shape, slider click,
+  45 s playback-from-the-past, goLive) drive Chrome via CDP and assert
+  against the page's `audio`/`hls`/`win` globals. Run from the project
+  directory (Chrome must be on PATH).
