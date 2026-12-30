@@ -296,6 +296,32 @@ html, body {
 .kind-badge.music::before { background: #4d9de0; }
 .kind-badge.other::before { background: #565b66; }
 
+/* Transcript row under a chunk that has text — clamped to two lines until
+   the row is clicked (.open). */
+#chunks-table tbody tr.chunk-transcript { cursor: pointer; }
+
+#chunks-table tbody tr.chunk-transcript td {
+  padding: 0 14px 10px 38px;
+  border-bottom: 1px solid var(--line);
+}
+
+.transcript-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+#chunks-table tbody tr.chunk-transcript.open .transcript-text {
+  display: block;
+  -webkit-line-clamp: none;
+  overflow: visible;
+}
+
 /* ----------------------------------------------------------- player bar --- */
 
 #player-bar {

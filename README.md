@@ -41,13 +41,17 @@ nohup setsid node server.js >> server.log 2>&1 & disown
 | `modelDir`     | `models` | YAMNet model + class map             |
 | `labelWorkers` | `2`      | Parallel speech/music classifiers    |
 | `chunkSec`     | `30`     | Chunk-builder cadence per station    |
+| `sttMaxAudioSec` | `480`  | Max chunk audio transcribed per station per chunk-builder pass |
+| `sttMaxChunks` | `3`      | Max chunks transcribed per station per pass |
+| `sttHardChunkSec` | `1800` | Lone-oversized-chunk cap (a single chunk over the whole per-pass budget still gets its turn when it's the only candidate) |
 
 ### `stations.json`
 
-Array of `{ "id", "label", "url" }`. The `id` is used for the buffer directory
-and URL paths; editing this file requires a restart (no UI station editing
-yet). Current list: Хоризонт, Зорана, Дарик, Епархийски глас, bTV, Nova News,
-BBC, Радио 1, Радио Фокус.
+Array of `{ "id", "label", "url", "lang" }`. The `id` is used for the buffer
+directory and URL paths; `lang` picks the TinyASR model pack for chunk
+transcription (see Chunking); editing this file requires a restart (no UI
+station editing yet). Current list: Хоризонт, Зорана, Дарик, Епархийски глас,
+bTV, Nova News, BBC, Радио 1, Радио Фокус.
 
 ## How it works
 
@@ -122,7 +126,8 @@ chunks, one file per chunk in `buffer/<id>/chunks/chunk_<round(start)>.json`:
 {"station":"bbc","id":7,"start":1798637907.073,"end":1798637937.073,
  "kind":"speech","duration":30,"seqs":[37779,37780,37781],
  "kinds":["speech","speech","speech"],
- "scores":[[0.529,0.266,0.106],[0.594,0.272,0.114],[0.535,0.202,0.127]]}
+ "scores":[[0.529,0.266,0.106],[0.594,0.272,0.114],[0.535,0.202,0.127]],
+ "text":"And what was it like to do an all-nighter? …"}
 ```
 
 - Bounds are re-derived from the segment files through `lib/segments.mjs`
@@ -147,10 +152,34 @@ chunks, one file per chunk in `buffer/<id>/chunks/chunk_<round(start)>.json`:
   mid-run can never empty the directory. Unchanged chunks aren't rewritten
   (no mtime churn); a pass that changed nothing logs nothing.
 - The server spawns it **per station, sequentially** every `chunkSec` (30 s):
-  `node scripts/build-chunks.mjs --station <id>`, one child at a time, 60 s
-  SIGKILL timeout per station, a skipped tick if a chain overruns, child
-  SIGTERM'd on shutdown. Run it by hand for all stations with
-  `node scripts/build-chunks.mjs` (`--dry-run` prints without writing).
+  `node scripts/build-chunks.mjs --station <id>`, one child at a time, 120 s
+  SIGKILL timeout per station (headroom for the transcription pass below), a
+  skipped tick if a chain overruns, child SIGTERM'd on shutdown. Run it by
+  hand for all stations with `node scripts/build-chunks.mjs` (`--dry-run`
+  prints without writing; `--no-stt` skips transcription).
+
+**Transcription** — stable `speech` chunks are transcribed in-pass with
+[TinyASR](https://github.com/dkaraush/tinyasr) (Telegram's Whisper binding;
+`uv tool install --python 3.12 --no-build tinyasr`, binary resolved via
+`TINYASR_BIN` → `~/.local/bin/tinyasr` → PATH; missing binary logs one line
+and the chain runs labels-only):
+
+- Stability is free — the pass already reads each chunk's previous file, so
+  "seqs unchanged" means the chunk stopped growing. A stable text-less speech
+  chunk is a candidate; its segments are concatenated with ffmpeg
+  (`-fflags +genpts`, which bridges recorder-restart holes) into a 16 kHz mono
+  WAV in a temp dir and run through `tinyasr transcribe --model <pack>
+  --json`. `text` lands on the chunk JSON via the atomic rename and carries
+  forward across rewrites; a grown chunk drops its text and is transcribed
+  again once it settles. An empty transcript is a final verdict (VAD found no
+  speech), not a failure.
+- Language → pack comes from the station's `lang` field (`bg` →
+  `bg-sr-hr-bs-sl-mk`, `en` → `en-es-it-pt`).
+- Budget: `sttMaxAudioSec` (480 s) + `sttMaxChunks` (3) per station pass,
+  oldest first; a lone chunk over the budget still gets its turn up to
+  `sttHardChunkSec` (1800 s) — the 4 h backlog drains gradually instead of
+  stalling the chain. Measured ~15× realtime (bg) to ~30× (en) at 4 threads;
+  a wedged `tinyasr` is SIGKILL'd after 95 s and retried on a later pass.
 
 Fetch the model once (gitignored, SHA-256 pinned):
 
@@ -170,7 +199,7 @@ prints top classes + verdict).
 | `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` |
 | `GET /api/stations/:id/segments` | `{id, from, to, liveAt, segments: [{seq, url, start, end}]}` (epoch seconds) |
 | `GET /api/stations/:id/labels` | `{id, from, to, labels: [{seq, start, end, kind}]}` — `kind` ∈ speech/music/other |
-| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{station, id, start, end, kind, duration, seqs, kinds, scores}]}` — sorted by start; `scores[i]` is the `[speech, music, other]` triple of `seqs[i]` |
+| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{station, id, start, end, kind, duration, seqs, kinds, scores, text?}]}` — sorted by start; `scores[i]` is the `[speech, music, other]` triple of `seqs[i]`; `text` (transcript) appears on stable speech chunks once transcribed |
 | `GET /hls/:id/playlist.m3u8`   | Sliding playlist with PDT tags                 |
 | `GET /hls/:id/seg_NNNNNN.ts`   | Segment files                                  |
 
@@ -189,7 +218,10 @@ prints top classes + verdict).
   else merged client-side from the labels with the same 1.5 s rule; clicking
   a row seeks to the beginning of that chunk and starts playback. The row for
   the chunk under the playhead is highlighted while playing, and each row's
-  duration bar is proportional to the chunk's length
+  duration bar is proportional to the chunk's length. Chunks with a
+  transcript get a second row under them (two-line clamp, click to expand;
+  the open state survives the 5 s re-render) and the row tooltip carries an
+  excerpt
 - LIVE button — server-anchored jump back to the edge; lights up when within
   30 s of live
 - Deep links: `/?station=<id>` auto-selects a station
@@ -240,8 +272,8 @@ prints top classes + verdict).
   station (56–320 kbps streams → ~0.5 GB/hour total). Shrink `retentionSec`
   to trim.
 - **Headless testing** — `scripts/cdp-labels-test.mjs` (label bands + DVR
-  seek), `scripts/cdp-chunks-test.mjs` (chunk table from the endpoint, row
-  click seek) and `scripts/cdp-stall-test.mjs` (playlist shape, slider click,
-  45 s playback-from-the-past, goLive) drive Chrome via CDP and assert
-  against the page's `audio`/`hls`/`win` globals. Run from the project
-  directory (Chrome must be on PATH).
+  seek), `scripts/cdp-chunks-test.mjs [station]` (chunk table from the
+  endpoint, transcript rows, row click seek) and `scripts/cdp-stall-test.mjs`
+  (playlist shape, slider click, 45 s playback-from-the-past, goLive) drive
+  Chrome via CDP and assert against the page's `audio`/`hls`/`win` globals.
+  Run from the project directory (Chrome must be on PATH).

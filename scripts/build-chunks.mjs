@@ -10,6 +10,13 @@
 //     seqs:  [24442, 24443, …],
 //     kinds: ["speech", "speech", …],
 //     scores: [[speech, music, other], …] }   // positional with seqs/kinds
+//     text:  "…" }          // transcript — stable speech chunks only (TinyASR)
+//
+// Stable speech chunks are transcribed in-pass: a chunk whose seqs are
+// unchanged from the previous pass has stopped growing; its segments are
+// concatenated to a 16 kHz WAV with ffmpeg and run through `tinyasr
+// transcribe`, and the text lands on the chunk JSON (carried across rewrites).
+// See the stt section for the budget and robustness details.
 //
 // Bounds come from the segment files, not from the sidecars: a sidecar's
 // start/end is stamped when the segment is classified and goes stale after an
@@ -20,12 +27,15 @@
 //   node scripts/build-chunks.mjs                     # every station
 //   node scripts/build-chunks.mjs --station bbc       # one station (server mode)
 //   node scripts/build-chunks.mjs --dry-run           # print, write nothing
+//   node scripts/build-chunks.mjs --no-stt            # chunks, no transcription
 //
 // server.js spawns this per station, sequentially, every config.chunkSec.
 
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   SEG_JSON,
@@ -50,6 +60,7 @@ const MIN_CHUNK_SEC = 30; // shorter runs are absorbed by their neighbour
 
 const argv = process.argv.slice(2);
 const DRY_RUN = argv.includes('--dry-run');
+const NO_STT = argv.includes('--no-stt');
 const stationFlag = (() => {
   const i = argv.indexOf('--station');
   return i >= 0 ? argv[i + 1] : null;
@@ -120,6 +131,171 @@ function mergeSameKind(runs) {
     }
   }
   return out;
+}
+
+// --------------------------------------------------------------------- stt --
+
+// Stable speech chunks get transcribed with TinyASR (uv tool binding of
+// dkaraush/tinyasr: `tinyasr transcribe <wav> --model <pack> --json`).
+// Stability is free: the write loop below already reads each chunk's file from
+// the previous pass, so "seqs unchanged" means the chunk stopped growing.
+// Text on a stable chunk carries forward; a grown chunk (seqs changed) drops
+// its text and is transcribed again once it settles.
+//
+// Audio: ffmpeg concat demuxer over the chunk's seg_*.ts → 16 kHz mono WAV.
+// `-fflags +genpts` bridges recorder-restart holes (verified against a 50-min
+// chunk straddling a restart). Budget: STT_MAX_AUDIO_SEC of audio per station
+// pass, oldest first, so the 4 h backlog drains gradually inside the server's
+// CHUNK_TIMEOUT_MS instead of stalling the chain. Measured on this box:
+// ~15× realtime (bg pack) to ~30× realtime (en pack), threads=4.
+
+const PACK_BY_LANG = { bg: 'bg-sr-hr-bs-sl-mk', en: 'en-es-it-pt' };
+const STT_LANG_FALLBACK = 'bg';
+const STT_THREADS = 4; // measured: identical text to 8, half the cores left for the recorders
+const STT_MAX_AUDIO_SEC = config.sttMaxAudioSec ?? 480; // per station pass
+const STT_MAX_CHUNKS = config.sttMaxChunks ?? 3;
+const STT_HARD_CHUNK_SEC = config.sttHardChunkSec ?? 1800; // lone oversized-chunk cap
+const STT_CALL_TIMEOUT_MS = 95_000; // a wedged tinyasr must not eat the child's whole timeout
+
+let tinyAsrBin; // memoized across stations in one run: string | false
+
+function resolveTinyAsr() {
+  if (tinyAsrBin !== undefined) return tinyAsrBin;
+  const candidates = [];
+  if (process.env.TINYASR_BIN) candidates.push(process.env.TINYASR_BIN);
+  candidates.push(path.join(os.homedir(), '.local', 'bin', 'tinyasr'), 'tinyasr');
+  tinyAsrBin = false;
+  for (const bin of candidates) {
+    const r = spawnSync(bin, ['transcribe', '--help'], { stdio: 'ignore', timeout: 10_000 });
+    if (r.status === 0) {
+      tinyAsrBin = bin;
+      break;
+    }
+  }
+  return tinyAsrBin;
+}
+
+function run(cmd, args, timeoutMs) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    const timer = timeoutMs ? setTimeout(() => child.kill('SIGKILL'), timeoutMs) : null;
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      resolve({ code: null, stdout, stderr: `${stderr}${err.message ?? err}` });
+    });
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+function sameSeqs(a, b) {
+  return (
+    Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
+  );
+}
+
+// Chunk audio → 16 kHz mono WAV via the concat demuxer. null when a segment
+// file is gone (reaped mid-pass) or ffmpeg rejects the concatenation.
+async function chunkWav(station, seqs, tmpDir) {
+  const dir = path.join(BUFFER_DIR, station.id);
+  const lines = [];
+  for (const seq of seqs) {
+    const file = path.join(dir, `seg_${String(seq).padStart(6, '0')}.ts`);
+    try {
+      await fsp.access(file);
+    } catch {
+      return null;
+    }
+    lines.push(`file '${file}'`);
+  }
+  const list = path.join(tmpDir, `${station.id}.txt`);
+  const wav = path.join(tmpDir, `${station.id}.wav`);
+  await fsp.writeFile(list, `${lines.join('\n')}\n`);
+  const r = await run(
+    'ffmpeg',
+    [
+      '-hide_banner', '-loglevel', 'error', '-fflags', '+genpts', '-f', 'concat', '-safe', '0',
+      '-i', list, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wav,
+    ],
+    60_000
+  );
+  return r.code === 0 ? wav : null;
+}
+
+// One chunk → transcript. Resolves to the text — possibly empty: exit 0 with
+// no VAD speech is a final verdict, not a failure — or null on any failure
+// (retry on a later pass; the chunk stays stable).
+async function transcribeChunk(bin, station, wav) {
+  const lang = station.lang ?? STT_LANG_FALLBACK;
+  const pack = PACK_BY_LANG[lang] ?? PACK_BY_LANG[STT_LANG_FALLBACK];
+  const r = await run(
+    bin,
+    [
+      'transcribe', wav, '--model', pack, '--language', lang,
+      '--threads', String(STT_THREADS), '--json',
+    ],
+    STT_CALL_TIMEOUT_MS
+  );
+  if (r.code !== 0) {
+    const tail = r.stderr.trim().split('\n').slice(-2).join(' | ').slice(0, 300);
+    console.error(`[chunks] ${station.id}: tinyasr failed: ${tail || `exit ${r.code}`}`);
+    return null;
+  }
+  try {
+    const out = JSON.parse(r.stdout);
+    return typeof out.text === 'string' ? out.text.trim() : null;
+  } catch {
+    console.error(`[chunks] ${station.id}: tinyasr output is not JSON`);
+    return null;
+  }
+}
+
+// Transcribe as many stable candidates as the budget allows. Mutates
+// chunk.text in place. Candidates arrive oldest-first (chunk sort order).
+async function sttPass(station, candidates) {
+  const none = { done: 0, audioSec: 0, ms: 0 };
+  if (candidates.length === 0) return none;
+  const bin = resolveTinyAsr();
+  if (!bin) {
+    console.error(`[chunks] ${station.id}: tinyasr not found (PATH / ~/.local/bin) — labels only`);
+    return none;
+  }
+  const t0 = Date.now();
+  let done = 0;
+  let audioSec = 0;
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tinyasr-'));
+  try {
+    for (const { chunk } of candidates) {
+      if (done >= STT_MAX_CHUNKS) break;
+      const fits = audioSec + chunk.duration <= STT_MAX_AUDIO_SEC;
+      // A single chunk bigger than the whole budget still gets its turn when
+      // it's the only thing on deck — up to the hard cap; beyond that it waits
+      // (or never: an absurdly long chunk simply stays untranscribed).
+      const lone = audioSec === 0 && chunk.duration <= STT_HARD_CHUNK_SEC;
+      if (!fits && !lone) continue;
+      const wav = await chunkWav(station, chunk.seqs, tmpDir);
+      if (!wav) {
+        console.error(
+          `[chunks] ${station.id}: no wav for chunk_${Math.round(chunk.start)} (missing segs?)`
+        );
+        continue;
+      }
+      const text = await transcribeChunk(bin, station, wav);
+      if (text === null) continue;
+      chunk.text = text;
+      done++;
+      audioSec += chunk.duration;
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+  return { done, audioSec: Math.round(audioSec), ms: Date.now() - t0 };
 }
 
 // ---------------------------------------------------------------- build --
@@ -196,7 +372,16 @@ async function buildStation(station, index) {
   });
   chunks.sort((a, b) => a.start - b.start);
 
-  const stats = { chunks: chunks.length, segments: items.length, settled: settled.length, written: 0, pruned: 0 };
+  const stats = {
+    chunks: chunks.length,
+    segments: items.length,
+    settled: settled.length,
+    written: 0,
+    pruned: 0,
+    stt: 0,
+    sttAudioSec: 0,
+    sttMs: 0,
+  };
 
   if (DRY_RUN) {
     console.log(JSON.stringify({ station: station.id, stats, chunks }, null, 2));
@@ -205,25 +390,60 @@ async function buildStation(station, index) {
 
   await fsp.mkdir(chunksDir, { recursive: true });
 
-  // Write-then-prune: every chunk is (re)written atomically first and only
-  // afterwards are the leftovers removed, so a pass killed mid-run can never
-  // empty the directory the server serves from.
-  const kept = new Set();
+  // Names first: the prev-file read (carry + stability) and the write loop
+  // below work off the same names.
+  const names = [];
   const used = new Set();
   for (const chunk of chunks) {
     let name = `chunk_${Math.round(chunk.start)}.json`;
     if (used.has(name)) name = `chunk_${Math.round(chunk.start)}-${chunk.seqs[0]}.json`;
     used.add(name);
+    names.push(name);
+  }
+
+  // Read each chunk's previous file once: carry text forward when seqs are
+  // unchanged, and collect stable text-less speech chunks as STT candidates.
+  const prevs = new Array(chunks.length).fill(null);
+  const candidates = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    try {
+      prevs[i] = await fsp.readFile(path.join(chunksDir, names[i]), 'utf8');
+    } catch {
+      continue; // new chunk
+    }
+    let prevObj = null;
+    try {
+      prevObj = JSON.parse(prevs[i]);
+    } catch {
+      continue; // mid-write or corrupt — treated as new
+    }
+    if (!sameSeqs(prevObj.seqs, chunk.seqs)) continue; // grew/changed → unstable
+    if (typeof prevObj.text === 'string') {
+      chunk.text = prevObj.text; // carry forward (an empty string counts: VAD found nothing, final)
+    } else if (chunk.kind === 'speech') {
+      candidates.push({ chunk });
+    }
+  }
+
+  if (!NO_STT) {
+    const stt = await sttPass(station, candidates);
+    stats.stt = stt.done;
+    stats.sttAudioSec = stt.audioSec;
+    stats.sttMs = stt.ms;
+  }
+
+  // Write-then-prune: every chunk is (re)written atomically first and only
+  // afterwards are the leftovers removed, so a pass killed mid-run can never
+  // empty the directory the server serves from.
+  const kept = new Set();
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const name = names[i];
     const text = JSON.stringify(chunk);
     const file = path.join(chunksDir, name);
     // Identical content → leave the file alone (no mtime churn, no rewrite).
-    let prev = null;
-    try {
-      prev = await fsp.readFile(file, 'utf8');
-    } catch {
-      /* new */
-    }
-    if (prev === text) {
+    if (prevs[i] === text) {
       kept.add(name);
       continue;
     }
@@ -268,10 +488,12 @@ for (const station of selected) {
     if (DRY_RUN) continue;
     // Silent when nothing moved: nine stations every 30 s would otherwise
     // bury server.log.
-    if (s.written || s.pruned) {
+    if (s.written || s.pruned || s.stt) {
       console.log(
         `[chunks] ${station.id}: ${s.chunks} chunks from ${s.segments} labels, ` +
-          `${s.written} written, ${s.pruned} pruned (${Date.now() - t0} ms)`
+          `${s.written} written, ${s.pruned} pruned` +
+          (s.stt ? `, ${s.stt} transcribed (${s.sttAudioSec}s audio, ${s.sttMs} ms)` : '') +
+          ` (${Date.now() - t0} ms)`
       );
     }
   } catch (err) {

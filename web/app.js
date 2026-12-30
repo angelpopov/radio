@@ -38,6 +38,9 @@ let chunksCache = []; // [{start, end, kind, …}] in wall-clock order — serve
 // groupChunks(labelsCache) fallback
 let serverChunks = []; // raw /api/stations/:id/chunks payload cache
 let chunkRows = []; // [{tr, start, end}] parallel to chunksCache
+// Chunk starts whose transcript row is expanded — renderChunks rebuilds the
+// table every label poll, so the open state lives here, not in the DOM.
+const expandedChunks = new Set();
 let activeChunkIdx = -1;
 let activeRow = null;
 let lastScrolledKey = null;
@@ -233,6 +236,15 @@ function peakScore(c) {
   return peak;
 }
 
+// Short transcript snippet for the row tooltip; null when the chunk has no
+// text yet (unstable, unspeech, or still queued for TinyASR).
+function textExcerpt(c) {
+  if (typeof c.text !== 'string') return null;
+  const t = c.text.replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  return t.length > 140 ? `${t.slice(0, 140)}…` : t;
+}
+
 function renderChunks() {
   const scrollTop = chunksWrap.scrollTop;
   chunksBody.innerHTML = '';
@@ -259,6 +271,8 @@ function renderChunks() {
         ? ` · ${c.seqs.length} сегмента · пик ${peak.toFixed(2)}`
         : ` · ${c.seqs.length} сегмента`;
     }
+    const excerpt = textExcerpt(c);
+    if (excerpt) tr.title += ` · ${excerpt}`;
     const start = document.createElement('td');
     start.textContent = clockSec(c.start);
     const end = document.createElement('td');
@@ -295,6 +309,27 @@ function renderChunks() {
     });
     chunkRows.push({ tr, start: c.start, end: c.end });
     chunksBody.appendChild(tr);
+    if (excerpt) {
+      // Transcript row under the chunk: two lines clamped, click expands.
+      // Not part of chunkRows — the playhead highlight tracks base rows only.
+      const tx = document.createElement('tr');
+      tx.className = 'chunk-transcript';
+      if (expandedChunks.has(c.start)) tx.classList.add('open');
+      tx.title = 'Покажи/скрий текста';
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      const div = document.createElement('div');
+      div.className = 'transcript-text';
+      div.textContent = c.text;
+      td.appendChild(div);
+      tx.appendChild(td);
+      tx.addEventListener('click', () => {
+        tx.classList.toggle('open');
+        if (tx.classList.contains('open')) expandedChunks.add(c.start);
+        else expandedChunks.delete(c.start);
+      });
+      chunksBody.appendChild(tx);
+    }
   }
   chunksWrap.scrollTop = scrollTop;
   updateActiveChunk();

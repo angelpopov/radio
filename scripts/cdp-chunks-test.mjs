@@ -1,14 +1,18 @@
 // CDP chunk-table test: the chunk rows come from /api/stations/:id/chunks
-// (serverChunks), the row titles carry the segment count/peak score, and a
-// row click seeks to the chunk start.
+// (serverChunks), the row titles carry the segment count/peak score/transcript
+// excerpt, a row click seeks to the chunk start, and chunks with text get a
+// transcript row under them (two-line clamp, click expands, state survives
+// the 5 s re-render). Station defaults to bbc; pass one with transcribed
+// chunks as argv[2] to exercise the transcript assertions.
 import { spawn } from 'node:child_process';
 
 const PORT = 9225;
+const STATION = process.argv[2] ?? 'bbc';
 const chrome = spawn('google-chrome', [
   '--headless=new', '--no-sandbox', '--disable-gpu',
   '--autoplay-policy=no-user-gesture-required',
   `--remote-debugging-port=${PORT}`,
-  'http://localhost:8787/?station=bbc',
+  `http://localhost:8787/?station=${STATION}`,
 ], { stdio: 'ignore' });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -40,7 +44,7 @@ const check = (name, ok, detail = '') => {
 for (let i = 0; i < 30; i++) {
   await sleep(1000);
   const ready = await evalJs(`JSON.stringify({
-    rows: document.querySelectorAll('#chunks-body tr').length,
+    rows: document.querySelectorAll('#chunks-body tr:not(.chunk-transcript)').length,
     serverChunks: serverChunks.length,
     segs: win.segments.length
   })`);
@@ -53,9 +57,11 @@ const state = JSON.parse(await evalJs(`JSON.stringify({
   labels: labelsCache.length,
   serverChunks: serverChunks.length,
   clientChunks: groupChunks(labelsCache).length,
-  rows: document.querySelectorAll('#chunks-body tr').length,
+  rows: document.querySelectorAll('#chunks-body tr:not(.chunk-transcript)').length,
+  transcriptRows: document.querySelectorAll('#chunks-body tr.chunk-transcript').length,
+  textedChunks: serverChunks.filter(c => typeof c.text === 'string' && c.text.trim()).length,
   tableHidden: chunksWrap.hidden,
-  rowTitles: [...document.querySelectorAll('#chunks-body tr')].slice(0, 3).map(tr => tr.title),
+  rowTitles: [...document.querySelectorAll('#chunks-body tr:not(.chunk-transcript)')].slice(0, 3).map(tr => tr.title),
   kinds: [...new Set(serverChunks.map(c => c.kind))].sort(),
   firstRowStart: document.querySelector('#chunks-body tr td')?.textContent ?? null,
   chunkFirstStart: serverChunks[0]
@@ -76,13 +82,41 @@ check('kinds present', state.kinds.length >= 1, state.kinds.join(','));
 check('first row matches chunk start', state.firstRowStart === state.chunkFirstStart, `${state.firstRowStart} vs ${state.chunkFirstStart}`);
 check('every chunk has per-segment scores', state.hasScores);
 check('min chunk duration ≥ 30', state.minDur >= 30, `min ${state.minDur}s`);
+check(
+  'transcript row per texted chunk',
+  state.transcriptRows === state.textedChunks,
+  `${state.transcriptRows} rows vs ${state.textedChunks} texted chunks`
+);
 
-// click a middle row → seek to its start
+// transcript row: click expands, stays expanded across the 5 s label poll
+// re-render (expandedChunks state).
+if (state.textedChunks > 0) {
+  const tx = JSON.parse(await evalJs(`(async () => {
+    const row = document.querySelector('#chunks-body tr.chunk-transcript');
+    const text = row.querySelector('.transcript-text').textContent;
+    const start = chunkRows[chunkRows.findIndex(r => r.tr === row.previousElementSibling)]?.start;
+    const before = row.classList.contains('open');
+    row.click();
+    const opened = row.classList.contains('open');
+    await new Promise(r => setTimeout(r, 6000)); // survive one label-poll re-render
+    const kept = [...document.querySelectorAll('#chunks-body tr.chunk-transcript')]
+      .some(r => r.classList.contains('open') &&
+        chunkRows.find(cr => cr.tr === r.previousElementSibling)?.start === start);
+    return JSON.stringify({ text, start, before, opened, kept });
+  })()`));
+  console.log(JSON.stringify(tx, null, 1));
+  check('transcript text rendered', typeof tx.text === 'string' && tx.text.length > 0, `${(tx.text ?? '').slice(0, 60)}…`);
+  check('transcript row clamped before click', !tx.before);
+  check('transcript click expands', tx.opened);
+  check('expanded state survives re-render', tx.kept, `start=${tx.start}`);
+}
+
+// click a middle row → seek to its start. Transcript rows are interleaved,
+// so map the clicked base row back through chunkRows, not the DOM index.
 const seek = JSON.parse(await evalJs(`(async () => {
-  const rows = [...document.querySelectorAll('#chunks-body tr')];
+  const rows = [...document.querySelectorAll('#chunks-body tr:not(.chunk-transcript)')];
   const mid = rows[Math.floor(rows.length / 2)];
-  const want = chunksCache[findChunkIndex] ? null : null;
-  const idx = [...chunksBody.children].indexOf(mid);
+  const idx = chunkRows.findIndex(r => r.tr === mid);
   const target = chunksCache[idx];
   mid.click();
   await new Promise(r => setTimeout(r, 1500));

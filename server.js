@@ -688,12 +688,15 @@ const reaperTimer = setInterval(() => {
 
 // The chunk job is scripts/build-chunks.mjs, spawned once per station in
 // stations.json order, sequentially, every CHUNK_INTERVAL_MS. Sequential
-// because each pass is cheap (<1 s: sidecar reads + a few small writes) and
-// one process at a time keeps the I/O off the reaper's back; a per-station
-// child also means a corrupt sidecar flood fails one station, not the tick.
+// because a pass without transcription is cheap (<1 s: sidecar reads + a few
+// small writes) and one process at a time keeps the I/O off the reaper's
+// back; a per-station child also means a corrupt sidecar flood fails one
+// station, not the tick.
 const CHUNK_SCRIPT = path.join(ROOT, 'scripts', 'build-chunks.mjs');
 const CHUNK_INTERVAL_MS = (config.chunkSec ?? 30) * 1000;
-const CHUNK_TIMEOUT_MS = 60_000; // a wedged child must not stall the chain
+// Headroom for the in-child TinyASR pass (budgeted ~480 s of audio per pass,
+// ~15–30× realtime) — the builder's own per-call timeout is 95 s.
+const CHUNK_TIMEOUT_MS = 120_000; // a wedged child must not stall the chain
 
 let chunkChild = null;
 let chunkRunning = false;
