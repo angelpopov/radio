@@ -33,7 +33,7 @@ let selectedId = null;
 let stationsCache = [];
 let win = { from: 0, to: 0, liveAt: 0, segments: [] }; // epoch seconds
 let labelsCache = []; // [{seq, start, end, kind}] epoch seconds
-let chunksCache = []; // [{start, end, kind, …}] in wall-clock order — server
+let chunksCache = []; // [{start, end, kind, text?}] in wall-clock order — server
 // chunks when the chunk builder has produced any, else the client-side
 // groupChunks(labelsCache) fallback
 let serverChunks = []; // raw /api/stations/:id/chunks payload cache
@@ -225,24 +225,15 @@ function groupChunks(labels) {
   return chunks;
 }
 
-// Peak per-segment score of a server chunk, for the row tooltip. scores[i] is
-// [speech, music, other] for seqs[i], positionally aligned.
-function peakScore(c) {
-  if (!Array.isArray(c.scores) || !c.scores.length) return null;
-  let peak = 0;
-  for (const s of c.scores) {
-    for (const v of s ?? []) if (typeof v === 'number' && v > peak) peak = v;
-  }
-  return peak;
-}
-
-// Short transcript snippet for the row tooltip; null when the chunk has no
-// text yet (unstable, unspeech, or still queued for TinyASR).
+// Transcript snippet for the row + tooltip. The server already slims each
+// chunk to {start, end, kind, text?} — text is a ≤100-char excerpt; the
+// per-segment arrays (seqs/kinds/scores) and the full transcript stay on
+// disk. null when the chunk has none yet (unstable, unspeech, or still
+// queued for TinyASR) — e.g. on the client-side fallback path.
 function textExcerpt(c) {
   if (typeof c.text !== 'string') return null;
-  const t = c.text.replace(/\s+/g, ' ').trim();
-  if (!t) return null;
-  return t.length > 140 ? `${t.slice(0, 140)}…` : t;
+  const t = c.text.trim();
+  return t || null;
 }
 
 function renderChunks() {
@@ -265,12 +256,6 @@ function renderChunks() {
     const tr = document.createElement('tr');
     tr.tabIndex = 0;
     tr.title = `Пусни от ${clockSec(c.start)}`;
-    if (typeof c.duration === 'number' && c.seqs?.length) {
-      const peak = peakScore(c);
-      tr.title += peak
-        ? ` · ${c.seqs.length} сегмента · пик ${peak.toFixed(2)}`
-        : ` · ${c.seqs.length} сегмента`;
-    }
     const excerpt = textExcerpt(c);
     if (excerpt) tr.title += ` · ${excerpt}`;
     const start = document.createElement('td');

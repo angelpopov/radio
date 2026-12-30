@@ -199,7 +199,7 @@ prints top classes + verdict).
 | `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` |
 | `GET /api/stations/:id/segments` | `{id, from, to, liveAt, segments: [{seq, url, start, end}]}` (epoch seconds) |
 | `GET /api/stations/:id/labels` | `{id, from, to, labels: [{seq, start, end, kind}]}` — `kind` ∈ speech/music/other |
-| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{station, id, start, end, kind, duration, seqs, kinds, scores, text?}]}` — sorted by start; `scores[i]` is the `[speech, music, other]` triple of `seqs[i]`; `text` (transcript) appears on stable speech chunks once transcribed |
+| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{start, end, kind, text?}]}` — sorted by start; slimmed for the browser: the heavy per-segment arrays (`seqs`/`kinds`/`scores`) and full transcripts stay in the chunk JSON on disk, `text` is a ≤100-char excerpt appearing on stable speech chunks once transcribed |
 | `GET /hls/:id/playlist.m3u8`   | Sliding playlist with PDT tags                 |
 | `GET /hls/:id/seg_NNNNNN.ts`   | Segment files                                  |
 

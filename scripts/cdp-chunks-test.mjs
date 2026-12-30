@@ -1,9 +1,10 @@
 // CDP chunk-table test: the chunk rows come from /api/stations/:id/chunks
-// (serverChunks), the row titles carry the segment count/peak score/transcript
-// excerpt, a row click seeks to the chunk start, and chunks with text get a
-// transcript row under them (two-line clamp, click expands, state survives
-// the 5 s re-render). Station defaults to bbc; pass one with transcribed
-// chunks as argv[2] to exercise the transcript assertions.
+// (serverChunks — slim {start, end, kind, text?} payload), the row titles
+// carry a transcript excerpt, a row click seeks to the chunk start, and
+// chunks with text get a transcript row under them (two-line clamp, click
+// expands, state survives the 5 s re-render). Station defaults to bbc; pass
+// one with transcribed chunks as argv[2] to exercise the transcript
+// assertions.
 import { spawn } from 'node:child_process';
 
 const PORT = 9225;
@@ -67,8 +68,12 @@ const state = JSON.parse(await evalJs(`JSON.stringify({
   chunkFirstStart: serverChunks[0]
     ? new Date(serverChunks[0].start * 1000).toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : null,
-  hasScores: serverChunks.every(c => Array.isArray(c.scores) && c.scores.length === c.seqs.length),
-  minDur: Math.min(...serverChunks.map(c => c.duration))
+  slimPayload: serverChunks.every(c =>
+    typeof c.start === 'number' && typeof c.end === 'number' && typeof c.kind === 'string' &&
+    !('seqs' in c) && !('scores' in c) && !('kinds' in c) &&
+    (c.text === undefined || (typeof c.text === 'string' && c.text.length <= 101))
+  ),
+  minDur: Math.min(...serverChunks.map(c => c.end - c.start))
 })`));
 
 console.log(JSON.stringify(state, null, 1));
@@ -76,11 +81,10 @@ check('segments fetched', state.segs > 100, `${state.segs} segs`);
 check('server chunks fetched', state.serverChunks > 5, `${state.serverChunks} chunks`);
 check('rows rendered from server chunks', state.rows === state.serverChunks, `${state.rows} rows vs ${state.serverChunks} chunks`);
 check('table visible', !state.tableHidden);
-check('row title has segment count', /сегмента/.test(state.rowTitles[0] ?? ''), state.rowTitles[0]);
-check('row title has peak score', /пик \d/.test(state.rowTitles[0] ?? ''), state.rowTitles[0]);
+check('row title has start time', /Пусни от \d/.test(state.rowTitles[0] ?? ''), state.rowTitles[0]);
 check('kinds present', state.kinds.length >= 1, state.kinds.join(','));
 check('first row matches chunk start', state.firstRowStart === state.chunkFirstStart, `${state.firstRowStart} vs ${state.chunkFirstStart}`);
-check('every chunk has per-segment scores', state.hasScores);
+check('slim payload (no seqs/scores)', state.slimPayload);
 check('min chunk duration ≥ 30', state.minDur >= 30, `min ${state.minDur}s`);
 check(
   'transcript row per texted chunk',

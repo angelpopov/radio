@@ -600,6 +600,9 @@ async function handle(req, res) {
   // Serves the chunk files scripts/build-chunks.mjs writes into
   // buffer/<id>/chunks/. Stale at worst by one chunkSec pass; the file list
   // is small (tens of entries) so it is read per request, not cached.
+  // Slimmed for the web client: the heavy per-segment arrays (seqs/kinds/
+  // scores) and the full transcript stay on disk — the browser only needs
+  // start/end/kind plus a 100-char text excerpt.
   if ((m = /^\/api\/stations\/([^/]+)\/chunks$/.exec(p))) {
     const rec = recs.get(decodeURIComponent(m[1]));
     if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
@@ -613,11 +616,18 @@ async function handle(req, res) {
     const chunks = [];
     for (const name of entries) {
       if (!/^chunk_.*\.json$/.test(name)) continue;
+      let c;
       try {
-        chunks.push(JSON.parse(await fsp.readFile(path.join(rec.dir, 'chunks', name), 'utf8')));
+        c = JSON.parse(await fsp.readFile(path.join(rec.dir, 'chunks', name), 'utf8'));
       } catch {
         continue; // mid-write (the .tmp+rename dance makes this rare)
       }
+      const slim = { start: c.start, end: c.end, kind: c.kind };
+      if (typeof c.text === 'string' && c.text.trim()) {
+        const t = c.text.replace(/\s+/g, ' ').trim();
+        slim.text = t.length > 100 ? `${t.slice(0, 100)}…` : t;
+      }
+      chunks.push(slim);
     }
     chunks.sort((a, b) => a.start - b.start);
     return sendJSON(res, {
