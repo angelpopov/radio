@@ -75,9 +75,9 @@ Gaps in recording (station down, restart) simply become one long segment.
 
 **Playback** — the server builds a sliding HLS playlist from the settled
 segments, each tagged with `#EXT-X-PROGRAM-DATE-TIME` derived from its mtime.
-The browser (vendored hls.js, no CDN) maps wall-clock time ↔ media time via
-each fragment's PDT, so the custom hour-timeline scrubber can seek to any
-point in the recorded window.
+The browser (vendored hls.js, no CDN) maps wall-clock time ↔ media time from
+a seek-time anchor propagated during playback, so the custom hour-timeline
+scrubber can seek to any point in the recorded window.
 
 Notable hls.js settings in `web/app.js`:
 
@@ -160,10 +160,14 @@ prints top classes + verdict).
   segment over a whole recording gap — with eras interleaved that produced
   4-minute `EXTINF`s and backwards PDT jumps, and hls.js stalled mid-DVR.
   Holes between eras now just drop out of the timeline.
-- **The playhead's wall-clock position** is resolved from the fragment
-  actually containing `audio.currentTime`, not from the first fragment's
-  PDT — the two disagree across PDT discontinuities, which showed up as
-  the slider handle landing at the wrong spot after a DVR seek.
+- **Wall time propagates from a seek anchor, not from the fragment list.**
+  hls.js renumbers fragments on level updates — the whole DVR window can
+  slide under a stationary playhead (same PDTs, new media origin) — which
+  corrupts PDT lookups made later; the slider handle jumped ~50 min into the
+  past. Instead the app records a `{ct, wall}` correspondence at every
+  seek/live jump and propagates it exactly during 1× playback; a playhead
+  jump >2.5 s between frames (an hls.js yank to live) re-anchors from the
+  fragment list.
 
 ## Troubleshooting
 

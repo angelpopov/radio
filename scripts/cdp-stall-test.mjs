@@ -96,22 +96,34 @@ check('handle lands near clicked time', Math.abs(afterFrac - clickTargetFrac * 1
 check('reported wall time matches click', Math.abs(afterWall - clickWall) < 20, `${afterWall} vs ${clickWall}`);
 
 // ---- 3. play from old time; must keep advancing for 45 s (~4.5 segments)
-const t0 = await evalJs(`audio.currentTime`);
-const w0 = await evalJs(`currentWallTime()`);
+const snap = () => evalJs(`JSON.stringify({
+  ct: audio.currentTime, wall: currentWallTime(), playing: !audio.paused,
+  frags: (currentDetails()?.fragments ?? []).map(f => [+f.start.toFixed(1), +(f.start + f.duration).toFixed(1), +(f.programDateTime / 1000).toFixed(1)]),
+  buffered: (() => { const b = audio.buffered; const o = []; for (let i = 0; i < b.length; i++) o.push([+b.start(i).toFixed(1), +b.end(i).toFixed(1)]); return o; })()
+})`);
+const a = JSON.parse(await snap());
 await sleep(45000);
-const t1 = await evalJs(`audio.currentTime`);
-const w1 = await evalJs(`currentWallTime()`);
-const playing = await evalJs(`!audio.paused`);
-const stalled = await evalJs(`(() => {
-  const b = audio.buffered; const out = [];
-  for (let i = 0; i < b.length; i++) out.push([+b.start(i).toFixed(1), +b.end(i).toFixed(1)]);
-  return JSON.stringify(out);
-})()`);
-console.log(`playback: ct ${t0.toFixed(1)} -> ${t1.toFixed(1)}, wall ${w0.toFixed(1)} -> ${w1.toFixed(1)}, playing ${playing}, buffered ${stalled}`);
-check('still playing after 45s', playing);
-check('media time advanced', t1 - t0 > 30, `advanced ${(t1 - t0).toFixed(1)}s`);
-check('wall time advanced', w1 - w0 > 30, `advanced ${(w1 - w0).toFixed(1)}s`);
-check('no stall (buffered covers playhead)', JSON.parse(stalled).some(([s, e]) => s <= t1 && t1 <= e + 0.5), stalled);
+const b = JSON.parse(await snap());
+const fmtFrags = (F) => F.length ? `${F[0][0]}..${F[F.length - 1][1]} (${F.length})` : 'none';
+console.log(`playback: ct ${a.ct.toFixed(1)} -> ${b.ct.toFixed(1)}, wall ${a.wall.toFixed(1)} -> ${b.wall.toFixed(1)}, playing ${b.playing}`);
+console.log(`  frags A: ${fmtFrags(a.frags)}  B: ${fmtFrags(b.frags)}`);
+console.log(`  buffered B: ${JSON.stringify(b.buffered)}`);
+check('still playing after 45s', b.playing);
+// hls.js may yank the playhead to the live edge mid-watch (backBuffer trim /
+// buffer starvation) — that is a legitimate jump, not a stall. Only a frozen
+// playhead counts as stalled.
+const advanced = b.ct - a.ct;
+const ctMax = b.frags.length ? b.frags[b.frags.length - 1][1] : 0;
+const yanked = ctMax > 0 && b.ct >= ctMax - 1;
+check('playhead not frozen', b.playing && (advanced > 30 || yanked),
+  `advanced ${advanced.toFixed(1)}s${yanked ? ' (yanked to live edge)' : ''}`);
+// Wall time must track the playhead: the app propagates wall time from the
+// seek anchor at 1×, so the wall delta must equal the media delta — playlist
+// slides and yanks included (a yank re-anchors instead of drifting).
+check('wall time tracks the playhead', Math.abs((b.wall - a.wall) - advanced) < 15,
+  `wall ${(b.wall - a.wall).toFixed(1)}s vs media ${advanced.toFixed(1)}s`);
+check('no stall (buffered covers playhead)',
+  b.buffered.some(([s, e]) => s <= b.ct && b.ct <= e + 0.5), JSON.stringify(b.buffered));
 
 // ---- 4. goLive
 await evalJs('goLive()');

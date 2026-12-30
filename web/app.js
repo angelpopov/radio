@@ -37,11 +37,18 @@ let pollSegmentsTimer = null;
 let pollLabelsTimer = null;
 
 // wall-clock (epoch s) that corresponds to media time 0 in the hls.js
-// timeline; derived from the first fragment's program date time. Fallback
-// only — currentWallTime() prefers the fragment actually under the
-// playhead, because PDT jumps between recording eras make per-fragment
-// anchors disagree with the first fragment's.
+// timeline; derived from the first fragment's program date time. Last-resort
+// fallback — wallTimeAt() prefers the seek anchor below, then the fragment
+// list, because PDT jumps between recording eras make per-fragment anchors
+// disagree with the first fragment's.
 let wallAnchor = 0;
+
+// Media↔wall correspondence ({ct, wall}) established at the last seek or
+// live jump. hls.js renumbers fragments on level updates — the whole DVR
+// window can slide under a stationary playhead — which corrupts per-fragment
+// PDT lookups made later; propagating from a known correspondence is exact
+// while the playhead plays at 1×, so wallTimeAt() prefers it.
+let wallOrigin = null;
 
 // ---------------------------------------------------------------- formatting --
 
@@ -224,34 +231,56 @@ function drawTimeline() {
   updateHandle();
 }
 
-// wall-clock (epoch s) of the fragment under the playhead, or null when the
-// playhead sits outside the known fragment list (e.g. buffered ahead while
-// level details still describe an older playlist).
-function playheadAnchor() {
-  const v = audio;
+// wall-clock (epoch s) of a media-timeline position resolved from the
+// fragment list: the PDT of the fragment containing the position (after a
+// DVR seek, or across a PDT discontinuity between recording eras, the first
+// fragment's anchor can be minutes off the one that matters), or — when the
+// position sits outside the list (hls.js slid the window under the playhead,
+// or it sits in a hole between fragments) — extrapolated from the closest
+// fragment below.
+function wallAtMedia(ct) {
+  if (ct > 1e9) return ct; // epoch-anchored timeline
   const frags = currentDetails()?.fragments ?? [];
   for (const f of frags) {
     if (
       Number.isFinite(f.programDateTime) &&
-      v.currentTime >= f.start &&
-      v.currentTime < f.start + f.duration
+      ct >= f.start &&
+      ct < f.start + f.duration
     ) {
-      return f.programDateTime / 1000 - f.start;
+      return f.programDateTime / 1000 + (ct - f.start);
     }
   }
-  return null;
+  let best = null;
+  for (const f of frags) {
+    if (
+      Number.isFinite(f.programDateTime) &&
+      f.start + f.duration <= ct &&
+      (best === null || f.start > best.start)
+    ) {
+      best = f;
+    }
+  }
+  if (best) {
+    return best.programDateTime / 1000 + (ct - (best.start + best.duration));
+  }
+  return wallAnchor + ct;
+}
+
+// wall-clock (epoch s) corresponding to a media-timeline position. Prefers
+// the seek anchor (exact under 1× playback, immune to fragment renumbering);
+// falls back to the fragment list before the first seek.
+function wallTimeAt(ct) {
+  if (ct > 1e9) return ct;
+  if (wallOrigin) return wallOrigin.wall + (ct - wallOrigin.ct);
+  return wallAtMedia(ct);
+}
+
+function setWallOrigin(ct) {
+  wallOrigin = { ct, wall: wallAtMedia(ct) };
 }
 
 function currentWallTime() {
-  const v = audio;
-  // Media-timeline coordinate: fragment.programDateTime anchors media time 0
-  // to wall clock. (Epoch-anchored timelines report > 1e9.) Prefer the
-  // fragment actually containing the playhead: after a DVR seek (or across a
-  // PDT discontinuity between recording eras) the first fragment's anchor can
-  // be minutes off the one that matters.
-  if (v.currentTime > 1e9) return v.currentTime;
-  const anchor = playheadAnchor();
-  return (anchor ?? wallAnchor) + v.currentTime;
+  return wallTimeAt(audio.currentTime);
 }
 
 function updateHandle() {
@@ -278,7 +307,16 @@ function currentDetails() {
 }
 
 
+let lastCt = 0;
+
 function rafLoop() {
+  const ct = audio.currentTime;
+  // hls.js can yank the playhead elsewhere mid-watch (synchronizeToLiveEdge,
+  // buffer starvation, media recovery). seekTo/goLive re-anchor on their
+  // own; any other jump means the playhead moved somewhere wallOrigin
+  // doesn't know about — re-anchor from the fragment list.
+  if (wallOrigin && Math.abs(ct - lastCt) > 2.5) setWallOrigin(ct);
+  lastCt = ct;
   updateHandle();
   requestAnimationFrame(rafLoop);
 }
@@ -312,6 +350,7 @@ function seekTo(t) {
   if (v.currentTime > 1e9) {
     // epoch-anchored timeline: seek directly
     v.currentTime = t;
+    wallOrigin = { ct: t, wall: t };
     return;
   }
 
@@ -334,10 +373,12 @@ function seekTo(t) {
   });
   if (frag) {
     v.currentTime = frag.start + (t - frag.programDateTime / 1000);
+    wallOrigin = { ct: v.currentTime, wall: t };
     return;
   }
   if (wallAnchor) {
     v.currentTime = Math.max(0, t - wallAnchor);
+    wallOrigin = { ct: v.currentTime, wall: t };
   }
 }
 
@@ -453,6 +494,7 @@ async function select(id) {
     emptyPlaylistNudge = null;
   }
   wallAnchor = 0;
+  wallOrigin = null;
   win = { from: 0, to: 0, liveAt: 0, segments: [] };
   labelsCache = [];
   drawTimeline();
