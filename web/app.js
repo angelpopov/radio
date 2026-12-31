@@ -66,6 +66,34 @@ let wallAnchor = 0;
 // while the playhead plays at 1×, so wallTimeAt() prefers it.
 let wallOrigin = null;
 
+// Autoplay-policy-safe play(). hls.js's MANIFEST_PARSED (deep link / reload
+// with ?station=…) calls play() with no user gesture, which Chrome rejects
+// with NotAllowedError; a bare .catch(() => {}) swallowed it and left the
+// element paused forever. On that rejection, arm a one-shot retry for the
+// next click/key anywhere on the page.
+function tryPlay(el) {
+  const p = el.play();
+  if (p && p.catch) {
+    p.then(undefined, (e) => {
+      if (!e || e.name !== 'NotAllowedError') return;
+      const retry = () => {
+        document.removeEventListener('click', retry);
+        document.removeEventListener('keydown', retry);
+        el.removeEventListener('play', disarm);
+        el.play().catch(() => {});
+      };
+      const disarm = () => {
+        document.removeEventListener('click', retry);
+        document.removeEventListener('keydown', retry);
+      };
+      document.addEventListener('click', retry);
+      document.addEventListener('keydown', retry);
+      el.addEventListener('play', disarm);
+    });
+  }
+  return p;
+}
+
 // ---------------------------------------------------------------- formatting --
 
 const clock = (epochSec) =>
@@ -494,7 +522,7 @@ function playChunk(chunk) {
         /* metadata not loaded yet */
       }
     }
-    chunkAudio.play().catch(() => {});
+    tryPlay(chunkAudio);
     drawTimeline();
     drawLabels();
     updateHandle();
@@ -505,7 +533,7 @@ function playChunk(chunk) {
   leaveWavMode();
   if (!win.segments.length) return;
   seekTo(chunk.start);
-  audio.play().catch(() => {});
+  tryPlay(audio);
   updateHandle();
 }
 
@@ -781,11 +809,11 @@ function goLive() {
   leaveWavMode();
   if (!win.segments.length) {
     hls?.startLoad();
-    audio.play().catch(() => {});
+    tryPlay(audio);
     return;
   }
   if (!hls) {
-    audio.play().catch(() => {});
+    tryPlay(audio);
     return;
   }
   // 14 s behind the server's edge: inside the DVR window, close enough for
@@ -805,7 +833,7 @@ function goLive() {
   const le = lastEnd();
   if (le != null && target <= le - 15) {
     seekTo(target);
-    audio.play().catch(() => {});
+    tryPlay(audio);
     return;
   }
 
@@ -823,7 +851,7 @@ function goLive() {
   hls.on(Hls.Events.LEVEL_UPDATED, onLoaded);
   hls.stopLoad();
   hls.startLoad();
-  audio.play().catch(() => {});
+  tryPlay(audio);
 }
 
 
@@ -935,7 +963,7 @@ async function select(id) {
 
   if (!window.Hls || !Hls.isSupported()) {
     audio.src = `/hls/${id}/playlist.m3u8`;
-    audio.play().catch(() => {});
+    tryPlay(audio);
     return;
   }
 
@@ -961,7 +989,7 @@ async function select(id) {
   });
   hls.on(Hls.Events.MANIFEST_PARSED, () => {
     if (win.segments.length) setStage('');
-    if (playMode === 'live') audio.play().catch(() => {});
+    if (playMode === 'live') tryPlay(audio);
   });
   hls.on(Hls.Events.LEVEL_UPDATED, () => {
     refreshWallAnchor();
@@ -1002,7 +1030,7 @@ let emptyPlaylistNudge = null;
 
 btnPlay.addEventListener('click', () => {
   const player = activePlayer();
-  if (player.paused) player.play().catch(() => {});
+  if (player.paused) tryPlay(player);
   else player.pause();
 });
 
