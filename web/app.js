@@ -11,6 +11,7 @@
 const $ = (sel) => document.querySelector(sel);
 
 const audio = $('#audio');
+const chunkAudio = $('#chunk-audio');
 const btnPlay = $('#btn-play');
 const btnLive = $('#btn-live');
 const iconPlay = $('#icon-play');
@@ -29,6 +30,8 @@ const chunksBody = $('#chunks-body');
 const volume = $('#volume');
 
 let hls = null;
+let playMode = 'live'; // 'live' (hls.js DVR) | 'wav' (sealed chunk)
+let wavChunk = null; // {start, end, wav} currently in chunkAudio
 let selectedId = null;
 let stationsCache = [];
 let win = { from: 0, to: 0, liveAt: 0, segments: [] }; // epoch seconds
@@ -92,6 +95,15 @@ const durClock = (s) => {
   const sec = s % 60;
   const mm = String(m).padStart(h ? 2 : 1, '0');
   return `${h ? h + ':' : ''}${mm}:${String(sec).padStart(2, '0')}`;
+};
+
+const downloadName = (chunk) => {
+  const d = new Date(chunk.start * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp =
+    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_` +
+    `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  return `${selectedId}_${stamp}.wav`;
 };
 
 // ------------------------------------------------------------------ stations --
@@ -239,11 +251,11 @@ function textExcerpt(c) {
 function renderChunks() {
   const scrollTop = chunksWrap.scrollTop;
   chunksBody.innerHTML = '';
-  const chunks = win.segments.length
-    ? serverChunks.length
-      ? serverChunks
-      : groupChunks(labelsCache)
-    : [];
+  const chunks = serverChunks.length
+    ? serverChunks
+    : win.segments.length
+      ? groupChunks(labelsCache)
+      : [];
   chunksCache = chunks;
   chunkRows = [];
   activeChunkIdx = -1;
@@ -284,10 +296,25 @@ function renderChunks() {
     bar.appendChild(barFill);
     durCell.append(durText, bar);
     dur.appendChild(durCell);
-    tr.append(start, end, kind, dur);
+    const dl = document.createElement('td');
+    dl.className = 'dl';
+    if (c.wav) {
+      const a = document.createElement('a');
+      a.className = 'chunk-download';
+      a.href = c.wav;
+      a.download = downloadName(c);
+      a.title = 'Изтегли WAV';
+      a.setAttribute('aria-label', `Изтегли WAV ${clockSec(c.start)}–${clockSec(c.end)}`);
+      a.textContent = '⬇';
+      a.addEventListener('click', (e) => e.stopPropagation());
+      a.addEventListener('keydown', (e) => e.stopPropagation());
+      dl.appendChild(a);
+    }
+    tr.append(start, end, kind, dur, dl);
     const play = () => playChunk(c);
     tr.addEventListener('click', play);
     tr.addEventListener('keydown', (e) => {
+      if (e.target !== tr) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         play();
@@ -295,6 +322,36 @@ function renderChunks() {
     });
     chunkRows.push({ tr, start: c.start, end: c.end });
     chunksBody.appendChild(tr);
+    // BgGPT analysis row: title + summary under the chunk when available.
+    if (typeof c.title === 'string' || typeof c.summary === 'string') {
+      const ta = document.createElement('tr');
+      ta.className = 'chunk-analysis';
+      ta.title = 'Покажи/скрий обобщението';
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      const wrap = document.createElement('div');
+      wrap.className = 'analysis-box';
+      if (typeof c.title === 'string' && c.title.trim()) {
+        const h = document.createElement('div');
+        h.className = 'analysis-title';
+        h.textContent = c.title.trim();
+        wrap.appendChild(h);
+      }
+      if (typeof c.summary === 'string' && c.summary.trim()) {
+        const p = document.createElement('div');
+        p.className = 'analysis-summary';
+        p.textContent = c.summary.trim();
+        wrap.appendChild(p);
+      }
+      td.appendChild(wrap);
+      ta.appendChild(td);
+      ta.addEventListener('click', () => {
+        ta.classList.toggle('open');
+        if (ta.classList.contains('open')) expandedChunks.add(c.start);
+        else expandedChunks.delete(c.start);
+      });
+      chunksBody.appendChild(ta);
+    }
     if (excerpt) {
       // Transcript row under the chunk: two lines clamped, click expands.
       // Not part of chunkRows — the playhead highlight tracks base rows only.
@@ -303,7 +360,7 @@ function renderChunks() {
       if (expandedChunks.has(c.start)) tx.classList.add('open');
       tx.title = 'Покажи/скрий текста';
       const td = document.createElement('td');
-      td.colSpan = 4;
+      td.colSpan = 5;
       const div = document.createElement('div');
       div.className = 'transcript-text';
       div.textContent = c.text;
@@ -340,7 +397,8 @@ function findChunkIndex(t) {
 // per chunk (not on every 5 s label poll re-render).
 function updateActiveChunk() {
   let idx = -1;
-  if (selectedId && chunksCache.length && !audio.paused && !audio.ended) {
+  const player = activePlayer();
+  if (selectedId && chunksCache.length && !player.paused && !player.ended) {
     const t = currentWallTime();
     idx = findChunkIndex(t);
     if (idx < 0) {
@@ -371,8 +429,81 @@ function updateActiveChunk() {
   }
 }
 
+function activePlayer() {
+  return playMode === 'wav' ? chunkAudio : audio;
+}
+
+function syncPlayIcon() {
+  const player = activePlayer();
+  const playing = !player.paused && !player.ended;
+  iconPlay.style.display = playing ? 'none' : '';
+  iconPause.style.display = playing ? '' : 'none';
+}
+
+// Stop WAV playback and return to the HLS/DVR mode. Returns true if it was
+// actually in WAV mode.
+function leaveWavMode() {
+  if (playMode !== 'wav') return false;
+  chunkAudio.pause();
+  playMode = 'live';
+  wavChunk = null;
+  drawTimeline();
+  drawLabels();
+  return true;
+}
+
+function resetWavAudio() {
+  chunkAudio.pause();
+  chunkAudio.removeAttribute('src');
+  chunkAudio.load();
+  playMode = 'live';
+  wavChunk = null;
+  syncPlayIcon();
+}
+
+// A finished sealed chunk rolls into the next row of the chunk table: another
+// WAV starts straight away; an active row hands off to the HLS/DVR timeline.
+function advanceFromChunkAudio() {
+  if (playMode !== 'wav' || !wavChunk) return false;
+  const idx = chunksCache.findIndex(
+    (c) => c.wav === wavChunk.wav && c.start === wavChunk.start
+  );
+  const next = idx >= 0 ? chunksCache[idx + 1] : null;
+  if (!next) return false;
+  if (!next.wav && !win.segments.length) return false;
+  playChunk(next);
+  return true;
+}
+
 function playChunk(chunk) {
-  if (!selectedId || !win.segments.length) return;
+  if (!selectedId) return;
+  if (chunk.wav) {
+    // Sealed chunk: the WAV replaced the source segments, so play it from
+    // the dedicated element while keeping the HLS instance intact.
+    playMode = 'wav';
+    wavChunk = { start: chunk.start, end: chunk.end, kind: chunk.kind, wav: chunk.wav };
+    audio.pause();
+    const url = new URL(chunk.wav, location.href).href;
+    if (chunkAudio.src !== url) {
+      chunkAudio.src = chunk.wav;
+      chunkAudio.load();
+    } else {
+      try {
+        chunkAudio.currentTime = 0;
+      } catch {
+        /* metadata not loaded yet */
+      }
+    }
+    chunkAudio.play().catch(() => {});
+    drawTimeline();
+    drawLabels();
+    updateHandle();
+    updateActiveChunk();
+    syncPlayIcon();
+    return;
+  }
+  leaveWavMode();
+  if (!win.segments.length) return;
   seekTo(chunk.start);
   audio.play().catch(() => {});
   updateHandle();
@@ -380,6 +511,16 @@ function playChunk(chunk) {
 
 function drawLabels() {
   tlLabels.innerHTML = '';
+  if (playMode === 'wav' && wavChunk) {
+    // Timeline is scoped to the playing chunk: one band for its kind.
+    const div = document.createElement('div');
+    div.className = 'band ' + wavChunk.kind;
+    div.style.left = '0%';
+    div.style.width = '100%';
+    div.title = `${clock(wavChunk.start)}–${clock(wavChunk.end)} · ${KIND_BG[wavChunk.kind] ?? wavChunk.kind}`;
+    tlLabels.appendChild(div);
+    return;
+  }
   if (!labelsCache.length || !win.segments.length) return;
   const runs = groupChunks(labelsCache);
   for (const r of runs) {
@@ -397,23 +538,51 @@ function drawLabels() {
 
 // -------------------------------------------------------------- timeline ----
 
+// The timeline covers the full retained recording window during live/DVR
+// playback, or the currently playing sealed chunk's [start, end] span in WAV
+// mode so the slider tracks and scrubs that chunk.
+function timelineBounds() {
+  if (playMode === 'wav' && wavChunk) {
+    return { from: wavChunk.start, to: wavChunk.end };
+  }
+  return { from: win.from, to: win.to };
+}
+
 function posOf(t) {
-  return (t - win.from) / (win.to - win.from);
+  const { from, to } = timelineBounds();
+  return to > from ? (t - from) / (to - from) : 0;
 }
 
 function timeOfPos(frac) {
-  return win.from + frac * (win.to - win.from);
+  const { from, to } = timelineBounds();
+  return from + frac * (to - from);
 }
 
 function drawTimeline() {
-  if (!win.segments.length) {
+  const inWav = playMode === 'wav' && wavChunk;
+  if (!inWav && !win.segments.length) {
     tlTicks.innerHTML = '';
     tlLeft.textContent = clock(win.from);
     tlRight.textContent = clock(win.to);
+    updateHandle();
+    return;
+  }
+  tlTicks.innerHTML = '';
+  if (inWav) {
+    // Quarter marks; the bar is the chunk's own duration, so minute ticks
+    // from the recording window don't apply.
+    for (const pct of [25, 50, 75]) {
+      const tick = document.createElement('div');
+      tick.className = 'tick';
+      tick.style.left = pct + '%';
+      tlTicks.appendChild(tick);
+    }
+    tlLeft.textContent = clockSec(wavChunk.start);
+    tlRight.textContent = clockSec(wavChunk.end);
+    updateHandle();
     return;
   }
   // ticks every 10 minutes
-  tlTicks.innerHTML = '';
   const step = 600;
   let t = Math.ceil(win.from / step) * step;
   while (t <= win.to) {
@@ -480,13 +649,33 @@ function setWallOrigin(ct) {
 }
 
 function currentWallTime() {
+  if (playMode === 'wav' && wavChunk) {
+    const ct = Number.isFinite(chunkAudio.currentTime) ? chunkAudio.currentTime : 0;
+    return Math.max(wavChunk.start, Math.min(wavChunk.end, wavChunk.start + ct));
+  }
   return wallTimeAt(audio.currentTime);
 }
 
+function wavPlaybackFrac() {
+  const dur = chunkAudio.duration;
+  if (Number.isFinite(dur) && dur > 0 && Number.isFinite(chunkAudio.currentTime)) {
+    return Math.max(0, Math.min(1, chunkAudio.currentTime / dur));
+  }
+  return Math.max(0, Math.min(1, posOf(currentWallTime())));
+}
+
 function updateHandle() {
-  if (!win.segments.length) return;
+  const inWav = playMode === 'wav' && wavChunk;
+  if (!inWav && !win.segments.length) {
+    btnLive.classList.remove('at-live');
+    return;
+  }
   const t = dragging && dragT != null ? dragT : currentWallTime();
-  const frac = Math.max(0, Math.min(1, posOf(t)));
+  const frac = dragging && dragT != null
+    ? Math.max(0, Math.min(1, posOf(dragT)))
+    : inWav
+      ? wavPlaybackFrac()
+      : Math.max(0, Math.min(1, posOf(t)));
   tlHandle.style.left = frac * 100 + '%';
   tlFill.style.width = frac * 100 + '%';
   tlCursorTime.textContent = clockSec(t);
@@ -496,7 +685,7 @@ function updateHandle() {
   // 30 s mirrors hls.js's own "yank back to live" threshold.
   btnLive.classList.toggle(
     'at-live',
-    win.segments.length > 0 && win.to - currentWallTime() < 30
+    playMode === 'live' && win.segments.length > 0 && win.to - currentWallTime() < 30
   );
 }
 
@@ -510,13 +699,17 @@ function currentDetails() {
 let lastCt = 0;
 
 function rafLoop() {
-  const ct = audio.currentTime;
-  // hls.js can yank the playhead elsewhere mid-watch (synchronizeToLiveEdge,
-  // buffer starvation, media recovery). seekTo/goLive re-anchor on their
-  // own; any other jump means the playhead moved somewhere wallOrigin
-  // doesn't know about — re-anchor from the fragment list.
-  if (wallOrigin && Math.abs(ct - lastCt) > 2.5) setWallOrigin(ct);
-  lastCt = ct;
+  // WAV mode drives the wall clock from chunkAudio; don't feed that time into
+  // the HLS seek anchor.
+  if (playMode !== 'wav') {
+    const ct = audio.currentTime;
+    // hls.js can yank the playhead elsewhere mid-watch (synchronizeToLiveEdge,
+    // buffer starvation, media recovery). seekTo/goLive re-anchor on their
+    // own; any other jump means the playhead moved somewhere wallOrigin
+    // doesn't know about — re-anchor from the fragment list.
+    if (wallOrigin && Math.abs(ct - lastCt) > 2.5) setWallOrigin(ct);
+    lastCt = ct;
+  }
   updateHandle();
   updateActiveChunk();
   requestAnimationFrame(rafLoop);
@@ -536,6 +729,7 @@ function refreshWallAnchor() {
 }
 
 function seekTo(t) {
+  leaveWavMode();
   if (!selectedId || !win.segments.length) return;
   t = Math.max(win.from + 0.5, Math.min(win.to - 1, t));
 
@@ -584,6 +778,7 @@ function seekTo(t) {
 }
 
 function goLive() {
+  leaveWavMode();
   if (!win.segments.length) {
     hls?.startLoad();
     audio.play().catch(() => {});
@@ -636,17 +831,41 @@ function goLive() {
 
 let dragT = null;
 
+function timelineAvailable() {
+  return (playMode === 'wav' && wavChunk) || win.segments.length > 0;
+}
+
 function dragTimeFromEvent(e) {
   const rect = timeline.getBoundingClientRect();
   const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
   return timeOfPos(frac);
 }
 
+// Seek within the playing WAV; the slider is scoped to the chunk's [start,
+// end] while in WAV mode, so map that fraction onto the audio's duration.
+function seekWavToTime(t) {
+  if (playMode !== 'wav' || !wavChunk) return;
+  const frac = Math.max(0, Math.min(1, posOf(t)));
+  const span = wavChunk.end - wavChunk.start;
+  const dur = Number.isFinite(chunkAudio.duration) && chunkAudio.duration > 0
+    ? chunkAudio.duration
+    : span;
+  try {
+    chunkAudio.currentTime = frac * dur;
+  } catch {
+    /* metadata not loaded yet */
+  }
+}
+
 timeline.addEventListener('pointerdown', (e) => {
-  if (!win.segments.length) return;
+  if (!timelineAvailable()) return;
   dragging = true;
   dragT = dragTimeFromEvent(e);
-  timeline.setPointerCapture(e.pointerId);
+  try {
+    timeline.setPointerCapture(e.pointerId);
+  } catch {
+    /* pointer already released */
+  }
   tlCursor.style.display = '';
   tlCursor.style.left = posOf(dragT) * 100 + '%';
   updateHandle();
@@ -661,11 +880,12 @@ timeline.addEventListener('pointermove', (e) => {
 
 timeline.addEventListener('pointerup', (e) => {
   if (!dragging) return;
+  const t = dragTimeFromEvent(e);
   dragging = false;
   tlCursor.style.display = 'none';
-  const t = dragTimeFromEvent(e);
   dragT = null;
-  seekTo(t);
+  if (playMode === 'wav' && wavChunk) seekWavToTime(t);
+  else seekTo(t);
   updateHandle();
 });
 
@@ -690,6 +910,7 @@ async function select(id) {
     hls.destroy();
     hls = null;
   }
+  resetWavAudio();
   if (emptyPlaylistNudge) {
     clearInterval(emptyPlaylistNudge);
     emptyPlaylistNudge = null;
@@ -740,7 +961,7 @@ async function select(id) {
   });
   hls.on(Hls.Events.MANIFEST_PARSED, () => {
     if (win.segments.length) setStage('');
-    audio.play().catch(() => {});
+    if (playMode === 'live') audio.play().catch(() => {});
   });
   hls.on(Hls.Events.LEVEL_UPDATED, () => {
     refreshWallAnchor();
@@ -780,26 +1001,34 @@ let emptyPlaylistNudge = null;
 // ------------------------------------------------------------------- events --
 
 btnPlay.addEventListener('click', () => {
-  if (audio.paused) audio.play().catch(() => {});
-  else audio.pause();
+  const player = activePlayer();
+  if (player.paused) player.play().catch(() => {});
+  else player.pause();
 });
 
 btnLive.addEventListener('click', goLive);
 
 volume.addEventListener('input', () => {
-  audio.volume = parseFloat(volume.value);
+  const v = parseFloat(volume.value);
+  audio.volume = v;
+  chunkAudio.volume = v;
 });
 
-audio.addEventListener('play', () => {
-  iconPlay.style.display = 'none';
-  iconPause.style.display = '';
-  updateActiveChunk();
-});
-audio.addEventListener('pause', () => {
-  iconPlay.style.display = '';
-  iconPause.style.display = 'none';
-  updateActiveChunk();
-});
+for (const el of [audio, chunkAudio]) {
+  el.addEventListener('play', () => {
+    syncPlayIcon();
+    updateActiveChunk();
+  });
+  el.addEventListener('pause', () => {
+    syncPlayIcon();
+    updateActiveChunk();
+  });
+  el.addEventListener('ended', () => {
+    if (el === chunkAudio && advanceFromChunkAudio()) return;
+    syncPlayIcon();
+    updateActiveChunk();
+  });
+}
 
 // ----------------------------------------------------------------- polling --
 

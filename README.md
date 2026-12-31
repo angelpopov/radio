@@ -31,6 +31,10 @@ nohup setsid node server.js >> server.log 2>&1 & disown
 
 ### `config.json`
 
+Copy the tracked `config.example.json` to `config.json` and fill in
+`bggpt.apiKey` (or export `BGGPT_API_KEY` instead) — the live file is
+gitignored because it carries the key:
+
 | Key            | Default  | Meaning                              |
 | -------------- | -------- | ------------------------------------ |
 | `port`         | `8787`   | HTTP listen port                     |
@@ -41,9 +45,9 @@ nohup setsid node server.js >> server.log 2>&1 & disown
 | `modelDir`     | `models` | YAMNet model + class map             |
 | `labelWorkers` | `2`      | Parallel speech/music classifiers    |
 | `chunkSec`     | `30`     | Chunk-builder cadence per station    |
-| `sttMaxAudioSec` | `480`  | Max chunk audio transcribed per station per chunk-builder pass |
-| `sttMaxChunks` | `3`      | Max chunks transcribed per station per pass |
-| `sttHardChunkSec` | `1800` | Lone-oversized-chunk cap (a single chunk over the whole per-pass budget still gets its turn when it's the only candidate) |
+| `wavMaxAudioSec` | `900`  | Max chunk audio sealed into WAV per station per chunk-builder pass |
+| `sttThreads`   | `4`      | TinyASR threads for each background transcription job |
+| `bggpt`        | —        | `{ "apiKey", "model", "baseUrl" }` — BgGPT chunk analysis (see below); the key may also come from `BGGPT_API_KEY` |
 
 ### `stations.json`
 
@@ -84,8 +88,11 @@ counts as settled once it's untouched for ≥2 s and non-empty. A recorder
 restart starts a new seq run, preserving the real gap and emitting an HLS
 discontinuity.
 
-**Reaper** — every 15 s, deletes segments older than `retentionSec` + 2×
-`segmentSec` (≈0.5 GB/hour total across all nine stations).
+**Reaper** — every 15 s, moves segments older than `retentionSec` + 2×
+`segmentSec` out of the station dir. For debugging, removed segment/sidecar
+files (from retention or chunk sealing) are moved to
+`buffer/seq/<station>/` under their original names instead of being deleted;
+this archive is never pruned automatically.
 
 **Playback** — the server builds a sliding HLS playlist from the settled
 segments, each tagged with `#EXT-X-PROGRAM-DATE-TIME` derived from its mtime.
@@ -127,8 +134,14 @@ chunks, one file per chunk in `buffer/<id>/chunks/chunk_<round(start)>.json`:
  "kind":"speech","duration":30,"seqs":[37779,37780,37781],
  "kinds":["speech","speech","speech"],
  "scores":[[0.529,0.266,0.106],[0.594,0.272,0.114],[0.535,0.202,0.127]],
- "text":"And what was it like to do an all-nighter? …"}
+ "text":"And what was it like to do an all-nighter? …",
+ "title":"Late-Night Studio Confessions",
+ "summary":"Three guests describe what an all-nighter in the studio feels like…",
+ "wav":"chunk_1798637907.wav"}
 ```
+
+(`title`/`summary` are added by the BgGPT analysis queue once `text` lands;
+see below.)
 
 - Bounds are re-derived from the segment files through `lib/segments.mjs`
   (the same code `/api/…/labels` uses), **not** from the sidecars: a
@@ -147,44 +160,97 @@ chunks, one file per chunk in `buffer/<id>/chunks/chunk_<round(start)>.json`:
   restart the two eras' bounds are anchored independently — the wall-clock
   distance between them is downtime plus anchoring/NTP noise, not a content
   boundary. Same kind either side of a hole is one passage.
-- Writes are atomic (`.tmp` + rename) and **write-then-prune**: every chunk
-  is rewritten first, untouched leftovers are deleted after, so a pass killed
-  mid-run can never empty the directory. Unchanged chunks aren't rewritten
-  (no mtime churn); a pass that changed nothing logs nothing.
+- **Sealing** — when a chunk's `seqs` are unchanged from the previous pass,
+  it is completed: its segments are concatenated with ffmpeg
+  (`-fflags +genpts`, bridging recorder restart holes) into
+  `buffer/<id>/chunks/<chunk>.wav` (hidden unique temp + rename). `speech`
+  chunks are 16 kHz mono `pcm_s16le` (TinyASR input); `music` chunks are
+  48 kHz stereo `pcm_s16le`; `other` chunks preserve the source sample rate
+  and channels. The JSON gets `"wav": "<name>.wav"`, is written atomically,
+  and only then are the source `seg_*.ts` and `seg_*.json` files for its
+  `seqs` moved to `buffer/seq/<station>/` for debugging. A failed WAV build
+  leaves everything untouched and retries next pass. Sealed chunks are loaded
+  from their JSON/WAV on later passes (their source labels are gone) and
+  follow `retentionSec` like everything else — old sealed JSON + WAV are
+  pruned together. Leftover temp files and source files from a crash are
+  cleaned idempotently. Sealing is budgeted by `wavMaxAudioSec` (900 s) per
+  station pass, with at most one oversized chunk per pass, so the initial
+  backfill drains across passes.
+- WAV creation writes a hidden temp file in `chunks/` (unique per chunk) and
+  ffmpeg runs with `-y` and `-f wav`: without `-y` an existing output file
+  triggers the overwrite prompt, the ignored stdin answers EOF, and ffmpeg
+  **exits 0 without writing** — every later chunk in the pass could inherit
+  the previous chunk's audio. The finished temp is renamed over the final
+  name only on success.
+- Writes are atomic (hidden `.tmp` + rename) under a short per-station chunk
+  lock (`lib/chunks.mjs`) and **write-then-prune**: every chunk is rewritten
+  first, untouched leftovers are deleted after, so a pass killed mid-run can
+  never empty the directory. Unchanged chunks aren't rewritten (no mtime
+  churn); a pass that changed nothing logs nothing. The lock also serializes
+  metadata updates with the background STT queue, so a builder rewrite
+  preserves transcripts added concurrently.
 - The server spawns it **per station, sequentially** every `chunkSec` (30 s):
   `node scripts/build-chunks.mjs --station <id>`, one child at a time, 120 s
-  SIGKILL timeout per station (headroom for the transcription pass below), a
-  skipped tick if a chain overruns, child SIGTERM'd on shutdown. Run it by
-  hand for all stations with `node scripts/build-chunks.mjs` (`--dry-run`
-  prints without writing; `--no-stt` skips transcription).
+  SIGKILL timeout per station (headroom for WAV creation; transcription is
+  not on this timeout), a skipped tick if a chain overruns, child SIGTERM'd on
+  shutdown. Run it by hand for all stations with
+  `node scripts/build-chunks.mjs` (`--dry-run` prints without writing).
 
-**Transcription** — stable `speech` chunks are transcribed in-pass with
+**Transcription** — sealed `speech` chunks are transcribed by a background
+queue in `server.js` (`lib/stt-queue.mjs`), independent of the chunk-builder
+child, its 30 s cadence and its 120 s timeout, using
 [TinyASR](https://github.com/dkaraush/tinyasr) (Telegram's Whisper binding;
 `uv tool install --python 3.12 --no-build tinyasr`, binary resolved via
 `TINYASR_BIN` → `~/.local/bin/tinyasr` → PATH; missing binary logs one line
-and the chain runs labels-only):
+and runs labels-only):
 
-- Stability is free — the pass already reads each chunk's previous file, so
-  "seqs unchanged" means the chunk stopped growing. A stable text-less speech
-  chunk is a candidate; its segments are concatenated with ffmpeg
-  (`-fflags +genpts`, which bridges recorder-restart holes) into a 16 kHz mono
-  WAV in a temp dir and run through `tinyasr transcribe --model <pack>
-  --json`. `text` lands on the chunk JSON via the atomic rename and carries
-  forward across rewrites; a grown chunk drops its text and is transcribed
-  again once it settles. An empty transcript is a final verdict (VAD found no
-  speech), not a failure.
-- The temp dir is shared by the whole pass, so each chunk gets its own WAV
-  name and ffmpeg runs with `-y`: without it an existing output file triggers
-  the overwrite prompt, the ignored stdin answers EOF, and ffmpeg **exits 0
-  without writing** — the pass then silently re-transcribes the previous
-  chunk's WAV onto every later candidate.
-- Language → pack comes from the station's `lang` field (`bg` →
-  `bg-sr-hr-bs-sl-mk`, `en` → `en-es-it-pt`).
-- Budget: `sttMaxAudioSec` (480 s) + `sttMaxChunks` (3) per station pass,
-  oldest first; a lone chunk over the budget still gets its turn up to
-  `sttHardChunkSec` (1800 s) — the 4 h backlog drains gradually instead of
-  stalling the chain. Measured ~15× realtime (bg) to ~30× (en) at 4 threads;
-  a wedged `tinyasr` is SIGKILL'd after 95 s and retried on a later pass.
+- The queue scans `buffer/<id>/chunks/*.json` for sealed `speech` chunks with
+  no `text` field (an empty string is final), oldest first across all
+  stations, and drains continuously one chunk at a time. There is no
+  per-pass audio/chunk cap and no per-call timeout; it is kicked after each
+  station's builder pass, and failed jobs retry with exponential backoff
+  (30 s → 5 min). A sealed speech chunk keeps its persisted 16 kHz mono WAV,
+  so transcription works after the source segments are archived.
+- Each job runs `tinyasr transcribe <chunk>.wav --model <pack> --language
+  <lang> --threads <sttThreads> --json`. Language → pack comes from the
+  station's `lang` field (`bg` → `bg-sr-hr-bs-sl-mk`, `en` →
+  `en-es-it-pt`). Measured ~15× realtime (bg) to ~30× (en) at 4 threads.
+- The transcript is saved to the chunk JSON immediately via an atomic hidden
+  temp + rename under the shared per-station chunk lock
+  (`lib/chunks.mjs`), then carries forward across builder rewrites. The
+  STT writer re-reads the JSON under the lock and only writes if the chunk
+  still exists, is sealed, has the same `wav`/`seqs` and is still text-less;
+  an expired/pruned chunk is not resurrected. A grown/unsealed chunk drops
+  its text and is transcribed again once it seals. An empty transcript is a
+  final verdict (VAD found no speech), not a failure.
+
+**BgGPT analysis** — a second background queue (`lib/bggpt-queue.mjs`, also
+lives in `server.js`) turns transcripts into a title + summary with the
+[BgGPT API](https://api.bggpt.ai) (OpenAI-compatible chat completions, Bearer
+auth):
+
+- Candidates are sealed `speech` chunks with a non-empty `text` and no
+  `title`/`summary` yet, oldest first across all stations, drained one
+  request at a time and paced at 3 s between request starts (the 20 req/min
+  ceiling). Kicked after each station's builder pass and at boot.
+- `model` defaults to `BgGPT-4-Q3.8-27B` (32k context, temp 0.6 — the
+  recommended setting); `baseUrl` defaults to `https://api.bggpt.ai/v1`.
+  The key comes from `config.bggpt.apiKey` or `BGGPT_API_KEY`; without a key
+  the queue logs one line and stays idle.
+- The prompt asks for strict JSON `{"title": "…", "summary": "…"}` (same
+  language as the transcript; ≤120-char title, 2–4-sentence summary). Fences
+  and leading prose are tolerated — the outermost JSON object is extracted.
+  `max_tokens` is 2048 because reasoning tokens count against it; 1024 can
+  truncate the reply mid-JSON on longer transcripts.
+- Results are persisted immediately into the chunk JSON under the shared
+  per-station chunk lock (read-modify-write: skipped if the chunk expired,
+  was re-sealed with different `wav`/`seqs`, got a new transcript, or was
+  analyzed meanwhile). Failures retry with exponential backoff (30 s → 5
+  min); 429/5xx honour `Retry-After` when present. The in-flight request is
+  aborted on shutdown.
+- The chunks API includes `title`/`summary` in each slim chunk entry, and the
+  web UI shows a collapsible analysis row (title + clamped summary) above the
+  transcript row.
 
 Fetch the model once (gitignored, SHA-256 pinned):
 
@@ -204,7 +270,8 @@ prints top classes + verdict).
 | `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` |
 | `GET /api/stations/:id/segments` | `{id, from, to, liveAt, segments: [{seq, url, start, end}]}` (epoch seconds) |
 | `GET /api/stations/:id/labels` | `{id, from, to, labels: [{seq, start, end, kind}]}` — `kind` ∈ speech/music/other |
-| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{start, end, kind, text?}]}` — sorted by start; slimmed for the browser: the heavy per-segment arrays (`seqs`/`kinds`/`scores`) and full transcripts stay in the chunk JSON on disk, `text` is a ≤100-char excerpt appearing on stable speech chunks once transcribed |
+| `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{start, end, kind, title?, summary?, text?, wav?}]}` — sorted by start; slimmed for the browser: the heavy per-segment arrays (`seqs`/`kinds`/`scores`) and full transcripts stay in the chunk JSON on disk, `title`/`summary` appear once BgGPT-analyzed, `text` is a ≤100-char excerpt appearing on stable speech chunks once transcribed, `wav` is the sealed chunk's WAV URL |
+| `GET /chunks/:id/chunk_NNNNNN.wav` | Sealed chunk WAV (`audio/wav`, supports HEAD and HTTP Range/206) |
 | `GET /hls/:id/playlist.m3u8`   | Sliding playlist with PDT tags                 |
 | `GET /hls/:id/seg_NNNNNN.ts`   | Segment files                                  |
 
@@ -215,18 +282,29 @@ prints top classes + verdict).
 - Station list with live status dots (polled every 5 s)
 - Play/pause, volume
 - Draggable hour timeline with wall-clock cursor; drag to seek anywhere in
-  the recorded window
+  the recorded window. While a sealed chunk WAV is playing, the timeline
+  switches to that chunk's start–end range, tracking its playback position
+  and scrubbing within the WAV without leaving chunk playback; leaving WAV
+  mode restores the full recording timeline.
 - Speech/music band under the timeline (amber = speech, blue = music,
-  grey = other/unknown), refreshed with the 5 s poll
+  grey = other/unknown), refreshed with the 5 s poll; in chunk mode it shows
+  the playing chunk's kind across its span
 - Chunk table (speech/music/other runs with start/end/duration) — rendered
   from `/api/stations/:id/chunks` when the chunk builder has produced any,
-  else merged client-side from the labels with the same 1.5 s rule; clicking
-  a row seeks to the beginning of that chunk and starts playback. The row for
-  the chunk under the playhead is highlighted while playing, and each row's
-  duration bar is proportional to the chunk's length. Chunks with a
-  transcript get a second row under them (two-line clamp, click to expand;
-  the open state survives the 5 s re-render); the row tooltip is the clipped
-  transcript text itself (others show the seek hint)
+  else merged client-side from the labels with the same 1.5 s rule. Clicking
+  a sealed row plays its persisted WAV in the dedicated chunk-audio element;
+  clicking an active (unsealed) row seeks the HLS/DVR timeline to the
+  beginning of that chunk and plays. When a sealed WAV finishes, playback
+  continues automatically with the next chunk row (a WAV starts immediately;
+  an active row hands off to HLS/DVR). Sealed rows have a download button for
+  their WAV (named `<station>_<YYYYMMDD_HHMMSS>.wav`); clicking it does not
+  trigger row playback. The row for the chunk under the playhead is
+  highlighted while playing (including WAV playback), and each row's duration
+  bar is proportional to the chunk's length. Chunks with a BgGPT analysis get
+  a title + summary row under them (summary two-line clamped, click to
+  expand), and chunks with a transcript get a transcript row below that (also
+  clamp/expand; the open state survives the 5 s re-render); the row tooltip
+  is the clipped transcript text itself (others show the seek hint)
 - LIVE button — server-anchored jump back to the edge; lights up when within
   30 s of live
 - Deep links: `/?station=<id>` auto-selects a station
@@ -255,6 +333,13 @@ prints top classes + verdict).
   `EXTINF`s and backwards PDT jumps, hls.js stalled mid-DVR); using raw
   `end = mtime, start = end − 10 s` left 3–4 s holes whenever ntpd stepped
   the clock. Seq jumps still preserve the real gap between recording runs.
+- **Sealed chunks replace their source segments.** Once a chunk's WAV is
+  ready, its `seg_*.ts`/`seg_*.json` files are moved to
+  `buffer/seq/<station>/` (debug archive), so the HLS/DVR timeline only spans
+  the still-unsealed/live segments; sealed chunk rows and their WAVs remain
+  available from the chunk table until `retentionSec` expires. WAV playback uses a second `<audio>` element while hls.js stays
+  attached to the first, so switching between sealed WAV and the live DVR is
+  just pause/play + mode state.
 - **Wall time propagates from a seek anchor, not from the fragment list.**
   hls.js renumbers fragments on level updates — the whole DVR window can
   slide under a stationary playhead (same PDTs, new media origin) — which

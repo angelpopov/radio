@@ -2,3 +2,4 @@ buffer/
 node_modules/
 models/
 *.log
+config.json

@@ -2,7 +2,8 @@
 //
 // For every station in stations.json, a supervised ffmpeg process records the
 // live stream into fixed-length MPEG-TS segments (copy, no transcoding).
-// A reaper deletes segments older than the retention window (1 h by default).
+// A reaper moves segments older than the retention window (1 h by default) to
+// the debug archive buffer/seq/<station>/ (for debugging; nothing is deleted).
 // Each settled segment is classified speech/music/other by YAMNet (ONNX) and
 // the label lands in a JSON sidecar next to the segment, so the UI can draw a
 // content band under the timeline. An HTTP server exposes:
@@ -24,8 +25,11 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { createSttQueue } from './lib/stt-queue.mjs';
+import { createBggptQueue } from './lib/bggpt-queue.mjs';
 import {
   SEG_JSON,
+  archiveSegmentFile,
   sidecarOf,
   listSegments,
   segmentBounds,
@@ -203,10 +207,12 @@ async function reap(rec) {
   const now = Date.now();
   const { segs, labeled } = await listSegments(rec.dir);
   const cutoff = now - (RETENTION + 2 * SEGMENT) * 1000;
+  const archiveDir = path.join(BUFFER_DIR, 'seq', rec.station.id);
   for (const s of segs) {
     if (s.mtime < cutoff) {
-      await fsp.unlink(path.join(rec.dir, s.name)).catch(() => {});
-      await fsp.unlink(path.join(rec.dir, sidecarOf(s.name))).catch(() => {});
+      const side = sidecarOf(s.name);
+      await archiveSegmentFile(path.join(rec.dir, s.name), archiveDir, s.name);
+      await archiveSegmentFile(path.join(rec.dir, side), archiveDir, side);
     }
   }
   // recorded span = first settled segment start .. last settled segment end
@@ -565,6 +571,7 @@ async function handle(req, res) {
     } catch {
       /* no buffer dir yet */
     }
+    const sidecars = [];
     for (const name of entries) {
       const jm = SEG_JSON.exec(name);
       if (!jm) continue;
@@ -574,19 +581,26 @@ async function handle(req, res) {
       // normalized bounds from the segment itself.
       const bound = boundBySeq.get(seq);
       if (!bound || bound.end < from) continue;
-      let obj;
-      try {
-        obj = JSON.parse(await fsp.readFile(path.join(rec.dir, name), 'utf8'));
-      } catch {
-        continue; // mid-write or corrupt — skip until next poll
-      }
-      labels.push({
-        seq,
-        start: bound.start / 1000,
-        end: bound.end / 1000,
-        kind: obj.kind === 'speech' || obj.kind === 'music' ? obj.kind : 'other',
-      });
+      sidecars.push({ name, seq, bound });
     }
+    // Read in parallel for the same reason listSegments stats in parallel.
+    const parsed = await Promise.all(
+      sidecars.map(async ({ name, seq, bound }) => {
+        let obj;
+        try {
+          obj = JSON.parse(await fsp.readFile(path.join(rec.dir, name), 'utf8'));
+        } catch {
+          return null; // mid-write or corrupt — skip until next poll
+        }
+        return {
+          seq,
+          start: bound.start / 1000,
+          end: bound.end / 1000,
+          kind: obj.kind === 'speech' || obj.kind === 'music' ? obj.kind : 'other',
+        };
+      })
+    );
+    for (const l of parsed) if (l) labels.push(l);
     labels.sort((a, b) => a.start - b.start);
     return sendJSON(res, {
       id: rec.station.id,
@@ -602,7 +616,8 @@ async function handle(req, res) {
   // is small (tens of entries) so it is read per request, not cached.
   // Slimmed for the web client: the heavy per-segment arrays (seqs/kinds/
   // scores) and the full transcript stay on disk — the browser only needs
-  // start/end/kind plus a 100-char text excerpt.
+  // start/end/kind, the BgGPT title/summary (when analyzed), a 100-char text
+  // excerpt and the sealed WAV URL.
   if ((m = /^\/api\/stations\/([^/]+)\/chunks$/.exec(p))) {
     const rec = recs.get(decodeURIComponent(m[1]));
     if (!rec) return sendJSON(res, { error: 'unknown station' }, 404);
@@ -623,9 +638,14 @@ async function handle(req, res) {
         continue; // mid-write (the .tmp+rename dance makes this rare)
       }
       const slim = { start: c.start, end: c.end, kind: c.kind };
+      if (typeof c.title === 'string' && c.title.trim()) slim.title = c.title.trim();
+      if (typeof c.summary === 'string' && c.summary.trim()) slim.summary = c.summary.trim();
       if (typeof c.text === 'string' && c.text.trim()) {
         const t = c.text.replace(/\s+/g, ' ').trim();
         slim.text = t.length > 100 ? `${t.slice(0, 100)}…` : t;
+      }
+      if (typeof c.wav === 'string' && /^chunk_\d+(?:-\d+)?\.wav$/.test(c.wav)) {
+        slim.wav = `/chunks/${encodeURIComponent(rec.station.id)}/${c.wav}`;
       }
       chunks.push(slim);
     }
@@ -669,6 +689,62 @@ async function handle(req, res) {
     return;
   }
 
+  // GET /chunks/:id/chunk_NNNNNN.wav — sealed chunk audio
+  if ((m = /^\/chunks\/([^/]+)\/(chunk_\d+(?:-\d+)?\.wav)$/.exec(p))) {
+    const rec = recs.get(decodeURIComponent(m[1]));
+    if (!rec) return send404(res);
+    const file = path.join(rec.dir, 'chunks', m[2]);
+    let st;
+    try {
+      st = await fsp.stat(file);
+    } catch {
+      return send404(res);
+    }
+    if (!st.isFile()) return send404(res);
+    const headers = {
+      'content-type': 'audio/wav',
+      'accept-ranges': 'bytes',
+      'cache-control': 'no-store',
+    };
+    let start = 0;
+    let end = st.size - 1;
+    let status = 200;
+    const range = req.headers.range;
+    if (range) {
+      const rm = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      let bad = !rm || (rm[1] === '' && rm[2] === '');
+      if (!bad) {
+        if (rm[1] === '') {
+          const n = Number(rm[2]);
+          if (!Number.isFinite(n) || n <= 0) bad = true;
+          else {
+            start = Math.max(0, st.size - n);
+            end = st.size - 1;
+          }
+        } else {
+          start = Number(rm[1]);
+          end = rm[2] === '' ? st.size - 1 : Number(rm[2]);
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
+            bad = true;
+          } else {
+            end = Math.min(end, st.size - 1);
+          }
+        }
+      }
+      if (bad) {
+        res.writeHead(416, { 'content-range': `bytes */${st.size}` });
+        return res.end();
+      }
+      status = 206;
+      headers['content-range'] = `bytes ${start}-${end}/${st.size}`;
+    }
+    headers['content-length'] = end - start + 1;
+    res.writeHead(status, headers);
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(file, { start, end }).pipe(res);
+    return;
+  }
+
   // static web UI
   if (req.method === 'GET' || req.method === 'HEAD') return sendStatic(res, p);
 
@@ -704,19 +780,63 @@ const reaperTimer = setInterval(() => {
 // station, not the tick.
 const CHUNK_SCRIPT = path.join(ROOT, 'scripts', 'build-chunks.mjs');
 const CHUNK_INTERVAL_MS = (config.chunkSec ?? 30) * 1000;
-// Headroom for the in-child TinyASR pass (budgeted ~480 s of audio per pass,
-// ~15–30× realtime) — the builder's own per-call timeout is 95 s.
+// Headroom for WAV creation (wavMaxAudioSec per pass, one oversized chunk,
+// 60 s in-pass guard). Transcription runs in the separate background queue.
 const CHUNK_TIMEOUT_MS = 120_000; // a wedged child must not stall the chain
+
+// Background transcription queue: scans sealed speech chunks without text
+// across all stations, oldest first, one TinyASR child at a time. No
+// per-pass audio/chunk cap or call timeout — it runs independently of the
+// chunk-builder child and its 120 s timeout.
+const sttQueue = createSttQueue({
+  root: ROOT,
+  stations,
+  bufferDir: BUFFER_DIR,
+  retentionSec: RETENTION,
+  threads: config.sttThreads ?? 4,
+});
+
+// Background BgGPT analysis queue: scans sealed speech chunks that have a
+// transcript but no title/summary yet, oldest first, one API request at a
+// time (paced for the 20 req/min ceiling), and persists `title`/`summary`
+// back into the chunk JSON.
+const bggptQueue = createBggptQueue({
+  root: ROOT,
+  stations,
+  bufferDir: BUFFER_DIR,
+  retentionSec: RETENTION,
+  apiKey: config.bggpt?.apiKey || process.env.BGGPT_API_KEY || '',
+  model: config.bggpt?.model,
+  baseUrl: config.bggpt?.baseUrl,
+});
 
 let chunkChild = null;
 let chunkRunning = false;
 let chunkStopped = false;
+
+// Each chunk child gets its own process group so a timed-out/shutdown pass
+// takes its ffmpeg descendants with it — killing only the node child would
+// orphan a long WAV-build ffmpeg that keeps burning CPU.
+function killChunkTree(child, sig) {
+  if (!child?.pid) return;
+  try {
+    process.kill(-child.pid, sig);
+  } catch {
+    /* group already gone */
+  }
+  try {
+    child.kill(sig);
+  } catch {
+    /* already gone */
+  }
+}
 
 function runChunkStation(id) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CHUNK_SCRIPT, '--station', id], {
       cwd: ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
     });
     chunkChild = child;
     let errTail = '';
@@ -728,7 +848,7 @@ function runChunkStation(id) {
       if (chunkChild === child) chunkChild = null;
       resolve();
     };
-    const killTimer = setTimeout(() => child.kill('SIGKILL'), CHUNK_TIMEOUT_MS);
+    const killTimer = setTimeout(() => killChunkTree(child, 'SIGKILL'), CHUNK_TIMEOUT_MS);
     child.on('error', (err) => {
       console.log(`[chunks] ${id}: spawn: ${err.message}`);
       finish();
@@ -737,6 +857,9 @@ function runChunkStation(id) {
       if (code !== 0) {
         console.log(`[chunks] ${id}: exited ${sig ?? code}: ${errTail.trim()}`);
       }
+      // Sweep any descendant that outlived the builder (e.g. ffmpeg killed
+      // mid-WAV build).
+      killChunkTree(child, 'SIGKILL');
       finish();
     });
   });
@@ -749,6 +872,10 @@ async function chunkJob() {
     for (const station of stations) {
       if (chunkStopped) break;
       await runChunkStation(station.id);
+      if (!chunkStopped) {
+        sttQueue.kick();
+        bggptQueue.kick();
+      }
     }
   } finally {
     chunkRunning = false;
@@ -756,6 +883,8 @@ async function chunkJob() {
 }
 
 const chunkTimer = setInterval(chunkJob, CHUNK_INTERVAL_MS);
+sttQueue.kick(); // drain any pre-existing transcript backlog without waiting for the builder
+bggptQueue.kick(); // …and any pre-existing analysis backlog
 chunkJob(); // first pass at boot — don't make the user wait a full interval
 
 // initRecorder promises resolve only after each mkdir (IO) completes — the
@@ -776,7 +905,9 @@ function shutdown() {
   clearInterval(reaperTimer);
   chunkStopped = true; // stop the chain before it spawns the next station
   clearInterval(chunkTimer);
-  if (chunkChild) chunkChild.kill('SIGTERM');
+  sttQueue.stop();
+  bggptQueue.stop();
+  if (chunkChild) killChunkTree(chunkChild, 'SIGTERM');
   for (const rec of recs.values()) {
     rec.stopWanted = true;
     clearTimeout(rec.restartTimer);

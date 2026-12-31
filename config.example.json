@@ -4,5 +4,8 @@
   "segmentSec": 10,
   "bufferDir": "buffer",
   "webDir": "web",
-  "chunkSec": 30
+  "chunkSec": 30,
+  "bggpt": {
+    "apiKey": ""
+  }
 }
