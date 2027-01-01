@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createSttQueue } from './lib/stt-queue.mjs';
 import { createBggptQueue } from './lib/bggpt-queue.mjs';
+import { CHUNK_JSON_RE } from './lib/chunks.mjs';
 import {
   SEG_JSON,
   archiveSegmentFile,
@@ -113,6 +114,12 @@ function spawnFfmpeg(rec) {
     '-reconnect', '1',
     '-reconnect_streamed', '1',
     '-reconnect_delay_max', '5',
+    // Bound blocking IO: without a read timeout a half-open connection (stream
+    // server stops sending without closing the socket) leaves ffmpeg blocked
+    // forever. The supervisor only restarts on process exit, so the station
+    // silently stops producing segments while still looking "recording".
+    // 15 s of silence turns into an IO error, which triggers reconnect/exit.
+    '-rw_timeout', '15000000',
     '-i', station.url,
     '-c', 'copy',
     '-f', 'segment',
@@ -203,6 +210,39 @@ async function initRecorder(station, delayMs) {
 // ----------------------------------------------------------------- reaper --
 // also feeds the classification queue and cleans sidecars
 
+// Sealed chunks replace their source segments (which move to the debug
+// archive), so counting only the remaining seg_*.ts files makes recordedSec
+// drop back to the current unsealed tail. Include chunk JSON spans in the
+// retained recording span alongside settled source segments.
+async function chunkSpan(chunksDir, fromMs) {
+  let names;
+  try {
+    names = await fsp.readdir(chunksDir);
+  } catch {
+    return null;
+  }
+  let first = Infinity;
+  let last = -Infinity;
+  await Promise.all(
+    names.map(async (name) => {
+      if (!CHUNK_JSON_RE.test(name)) return;
+      let obj;
+      try {
+        obj = JSON.parse(await fsp.readFile(path.join(chunksDir, name), 'utf8'));
+      } catch {
+        return; // mid-write or corrupt — picked up on the next pass
+      }
+      if (typeof obj.start !== 'number' || typeof obj.end !== 'number') return;
+      const start = obj.start * 1000;
+      const end = obj.end * 1000;
+      if (!(end > start) || end <= fromMs) return;
+      if (start < first) first = start;
+      if (end > last) last = end;
+    })
+  );
+  return first < last ? { start: first, end: last } : null;
+}
+
 async function reap(rec) {
   const now = Date.now();
   const { segs, labeled } = await listSegments(rec.dir);
@@ -215,12 +255,18 @@ async function reap(rec) {
       await archiveSegmentFile(path.join(rec.dir, side), archiveDir, side);
     }
   }
-  // recorded span = first settled segment start .. last settled segment end
+  // recorded span = earliest retained settled segment or chunk start .. latest
+  // settled segment or chunk end
   const settled = settledOf(boundsOf(segs, now), now);
+  const chunks = await chunkSpan(path.join(rec.dir, 'chunks'), now - RETENTION * 1000);
+  let first = settled.length > 0 ? settled[0].start : Infinity;
+  let last = settled.length > 0 ? settled[settled.length - 1].end : -Infinity;
+  if (chunks) {
+    if (chunks.start < first) first = chunks.start;
+    if (chunks.end > last) last = chunks.end;
+  }
   rec.recordedSec =
-    settled.length > 0
-      ? Math.min(RETENTION, Math.max(0, (settled[settled.length - 1].end - settled[0].start) / 1000))
-      : 0;
+    first < last ? Math.min(RETENTION, Math.max(0, (last - first) / 1000)) : 0;
   if (classifier) {
     for (const s of settled) enqueueSegment(rec, s, labeled);
   }

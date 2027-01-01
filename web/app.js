@@ -301,13 +301,17 @@ function renderChunks() {
     tr.title = excerpt ?? `Пусни от ${clockSec(c.start)}`;
     const start = document.createElement('td');
     start.textContent = clockSec(c.start);
-    const end = document.createElement('td');
-    end.textContent = clockSec(c.end);
-    const kind = document.createElement('td');
+    const label = document.createElement('td');
+    label.className = 'chunk-title';
     const badge = document.createElement('span');
     badge.className = 'kind-badge ' + c.kind;
-    badge.textContent = KIND_BG[c.kind] ?? c.kind;
-    kind.appendChild(badge);
+    const badgeText = document.createElement('span');
+    badgeText.className = 'kind-label';
+    const speechTitle =
+      c.kind === 'speech' && typeof c.title === 'string' ? c.title.trim() : '';
+    badgeText.textContent = speechTitle || KIND_BG[c.kind] || c.kind;
+    badge.appendChild(badgeText);
+    label.appendChild(badge);
     const dur = document.createElement('td');
     dur.className = 'dur';
     const durCell = document.createElement('div');
@@ -338,7 +342,7 @@ function renderChunks() {
       a.addEventListener('keydown', (e) => e.stopPropagation());
       dl.appendChild(a);
     }
-    tr.append(start, end, kind, dur, dl);
+    tr.append(start, label, dur, dl);
     const play = () => playChunk(c);
     tr.addEventListener('click', play);
     tr.addEventListener('keydown', (e) => {
@@ -350,27 +354,22 @@ function renderChunks() {
     });
     chunkRows.push({ tr, start: c.start, end: c.end });
     chunksBody.appendChild(tr);
-    // BgGPT analysis row: title + summary under the chunk when available.
-    if (typeof c.title === 'string' || typeof c.summary === 'string') {
+    // BgGPT summary row under the speech chunk. The title lives in the main
+    // row, so this row carries the summary only (two lines clamped, click
+    // expands). Not in chunkRows — the playhead tracks base rows only.
+    if (typeof c.summary === 'string' && c.summary.trim()) {
       const ta = document.createElement('tr');
       ta.className = 'chunk-analysis';
+      if (expandedChunks.has(c.start)) ta.classList.add('open');
       ta.title = 'Покажи/скрий обобщението';
       const td = document.createElement('td');
-      td.colSpan = 5;
+      td.colSpan = 4;
       const wrap = document.createElement('div');
       wrap.className = 'analysis-box';
-      if (typeof c.title === 'string' && c.title.trim()) {
-        const h = document.createElement('div');
-        h.className = 'analysis-title';
-        h.textContent = c.title.trim();
-        wrap.appendChild(h);
-      }
-      if (typeof c.summary === 'string' && c.summary.trim()) {
-        const p = document.createElement('div');
-        p.className = 'analysis-summary';
-        p.textContent = c.summary.trim();
-        wrap.appendChild(p);
-      }
+      const p = document.createElement('div');
+      p.className = 'analysis-summary';
+      p.textContent = c.summary.trim();
+      wrap.appendChild(p);
       td.appendChild(wrap);
       ta.appendChild(td);
       ta.addEventListener('click', () => {
@@ -379,27 +378,6 @@ function renderChunks() {
         else expandedChunks.delete(c.start);
       });
       chunksBody.appendChild(ta);
-    }
-    if (excerpt) {
-      // Transcript row under the chunk: two lines clamped, click expands.
-      // Not part of chunkRows — the playhead highlight tracks base rows only.
-      const tx = document.createElement('tr');
-      tx.className = 'chunk-transcript';
-      if (expandedChunks.has(c.start)) tx.classList.add('open');
-      tx.title = 'Покажи/скрий текста';
-      const td = document.createElement('td');
-      td.colSpan = 5;
-      const div = document.createElement('div');
-      div.className = 'transcript-text';
-      div.textContent = c.text;
-      td.appendChild(div);
-      tx.appendChild(td);
-      tx.addEventListener('click', () => {
-        tx.classList.toggle('open');
-        if (tx.classList.contains('open')) expandedChunks.add(c.start);
-        else expandedChunks.delete(c.start);
-      });
-      chunksBody.appendChild(tx);
     }
   }
   chunksWrap.scrollTop = scrollTop;

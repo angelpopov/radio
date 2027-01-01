@@ -1,13 +1,12 @@
 // CDP chunk-table test: the chunk rows come from /api/stations/:id/chunks
-// (serverChunks — slim {start, end, kind, text?, wav?} payload), a texted
-// row's tooltip is the clipped text itself (others get the seek hint), rows
-// without a WAV seek the HLS/DVR timeline, sealed rows play their WAV through
-// the dedicated chunk-audio element, and chunks with text get a transcript
-// row under them (two-line clamp, click expands, state survives the 5 s
-// re-render). Sealed speech chunks with BgGPT analysis carry an extra
-// analysis row (tr.chunk-analysis) above the transcript row. Station defaults
-// to bbc; pass one with transcribed chunks as argv[2] to exercise the
-// transcript assertions.
+// (serverChunks — slim {start, end, kind, text?, title?, summary?, wav?}
+// payload), a texted row's tooltip is the clipped text itself (others get the
+// seek hint), rows without a WAV seek the HLS/DVR timeline, sealed rows play
+// their WAV through the dedicated chunk-audio element. Speech rows show the
+// BgGPT title in the main row, and chunks with a summary carry a single
+// expandable summary row (tr.chunk-analysis, no title, no transcript row).
+// Station defaults to bbc; pass one with analyzed chunks as argv[2] to
+// exercise the summary assertions.
 import { spawn, spawnSync } from 'node:child_process';
 
 const PORT = 9225;
@@ -91,12 +90,13 @@ const state = JSON.parse(await evalJs(`JSON.stringify({
   rows: document.querySelectorAll('#chunks-body tr:not(.chunk-transcript):not(.chunk-analysis)').length,
   transcriptRows: document.querySelectorAll('#chunks-body tr.chunk-transcript').length,
   analysisRows: document.querySelectorAll('#chunks-body tr.chunk-analysis').length,
-  titledChunks: serverChunks.filter(c => typeof c.title === 'string' || typeof c.summary === 'string').length,
-  analysisTitles: [...document.querySelectorAll('#chunks-body tr.chunk-analysis .analysis-title')]
+  summaryChunks: serverChunks.filter(c => typeof c.summary === 'string' && c.summary.trim()).length,
+  analysisSummaries: [...document.querySelectorAll('#chunks-body tr.chunk-analysis .analysis-summary')]
     .map(el => el.textContent),
-  titledTitles: serverChunks
-    .filter(c => typeof c.title === 'string' || typeof c.summary === 'string')
-    .map(c => (c.title ?? '').trim()),
+  summaryTexts: serverChunks
+    .filter(c => typeof c.summary === 'string' && c.summary.trim())
+    .map(c => c.summary.trim()),
+  analysisTitleEls: document.querySelectorAll('#chunks-body tr.chunk-analysis .analysis-title').length,
   textedChunks: serverChunks.filter(c => typeof c.text === 'string' && c.text.trim()).length,
   wavChunks: serverChunks.filter(c => typeof c.wav === 'string').length,
   downloadLinks: document.querySelectorAll('#chunks-body a.chunk-download').length,
@@ -137,15 +137,16 @@ check('server chunks fetched', state.serverChunks > 3, `${state.serverChunks} ch
 check('sealed chunks expose wav url', state.wavChunks > 0, `${state.wavChunks} wav chunks`);
 check('rows rendered from server chunks', state.rows === state.serverChunks, `${state.rows} rows vs ${state.serverChunks} chunks`);
 check(
-  'analysis rows match analyzed chunks',
-  state.analysisRows === state.titledChunks,
-  `${state.analysisRows} analysis rows vs ${state.titledChunks} analyzed chunks`
+  'summary rows match chunks with summary',
+  state.analysisRows === state.summaryChunks,
+  `${state.analysisRows} summary rows vs ${state.summaryChunks} summarized chunks`
 );
 check(
-  'analysis titles match payload',
-  state.analysisTitles.join('\u0000') === state.titledTitles.join('\u0000'),
-  `${state.analysisTitles.length} titles`
+  'summary text matches payload',
+  state.analysisSummaries.join('\u0000') === state.summaryTexts.join('\u0000'),
+  `${state.analysisSummaries.length} summaries`
 );
+check('summary rows do not repeat the title', state.analysisTitleEls === 0, `${state.analysisTitleEls} title elements`);
 check('table visible', !state.tableHidden);
 check('row titles (clipped text or seek hint)', state.titleOk);
 check('kinds present', state.kinds.length >= 1, state.kinds.join(','));
@@ -158,32 +159,32 @@ check(
 );
 check('min chunk duration ≥ 30', state.minDur >= 30, `min ${state.minDur}s`);
 check(
-  'transcript row per texted chunk',
-  state.transcriptRows === state.textedChunks,
-  `${state.transcriptRows} rows vs ${state.textedChunks} texted chunks`
+  'transcript rows removed',
+  state.transcriptRows === 0,
+  `${state.transcriptRows} transcript rows`
 );
 
-// transcript row: click expands, stays expanded across the 5 s label poll
+// summary row: click expands, stays expanded across the 5 s label poll
 // re-render (expandedChunks state).
-if (state.textedChunks > 0) {
-  const tx = JSON.parse(await evalJs(`(async () => {
-    const row = document.querySelector('#chunks-body tr.chunk-transcript');
-    const text = row.querySelector('.transcript-text').textContent;
+if (state.summaryChunks > 0) {
+  const sx = JSON.parse(await evalJs(`(async () => {
+    const row = document.querySelector('#chunks-body tr.chunk-analysis');
+    const summary = row.querySelector('.analysis-summary').textContent;
     const start = chunkRows[chunkRows.findIndex(r => r.tr === row.previousElementSibling)]?.start;
     const before = row.classList.contains('open');
     row.click();
     const opened = row.classList.contains('open');
     await new Promise(r => setTimeout(r, 6000)); // survive one label-poll re-render
-    const kept = [...document.querySelectorAll('#chunks-body tr.chunk-transcript')]
+    const kept = [...document.querySelectorAll('#chunks-body tr.chunk-analysis')]
       .some(r => r.classList.contains('open') &&
         chunkRows.find(cr => cr.tr === r.previousElementSibling)?.start === start);
-    return JSON.stringify({ text, start, before, opened, kept });
+    return JSON.stringify({ summary, start, before, opened, kept });
   })()`));
-  console.log(JSON.stringify(tx, null, 1));
-  check('transcript text rendered', typeof tx.text === 'string' && tx.text.length > 0, `${(tx.text ?? '').slice(0, 60)}…`);
-  check('transcript row clamped before click', !tx.before);
-  check('transcript click expands', tx.opened);
-  check('expanded state survives re-render', tx.kept, `start=${tx.start}`);
+  console.log(JSON.stringify(sx, null, 1));
+  check('summary text rendered', typeof sx.summary === 'string' && sx.summary.length > 0, `${(sx.summary ?? '').slice(0, 60)}…`);
+  check('summary row clamped before click', !sx.before);
+  check('summary click expands', sx.opened);
+  check('expanded state survives re-render', sx.kept, `start=${sx.start}`);
 }
 
 // Download click must not bubble into the row's play handler.

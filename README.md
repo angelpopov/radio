@@ -238,8 +238,9 @@ auth):
   The key comes from `config.bggpt.apiKey` or `BGGPT_API_KEY`; without a key
   the queue logs one line and stays idle.
 - The prompt asks for strict JSON `{"title": "…", "summary": "…"}` (same
-  language as the transcript; ≤120-char title, 2–4-sentence summary). Fences
-  and leading prose are tolerated — the outermost JSON object is extracted.
+  language as the transcript; ≤120-char title, summary as a 3–6 item
+  newline-separated `- ` bullet list). Fences and leading prose are tolerated —
+  the outermost JSON object is extracted.
   `max_tokens` is 2048 because reasoning tokens count against it; 1024 can
   truncate the reply mid-JSON on longer transcripts.
 - Results are persisted immediately into the chunk JSON under the shared
@@ -248,9 +249,9 @@ auth):
   analyzed meanwhile). Failures retry with exponential backoff (30 s → 5
   min); 429/5xx honour `Retry-After` when present. The in-flight request is
   aborted on shutdown.
-- The chunks API includes `title`/`summary` in each slim chunk entry, and the
-  web UI shows a collapsible analysis row (title + clamped summary) above the
-  transcript row.
+- The chunks API includes `title`/`summary` in each slim chunk entry; the web
+  UI shows the title in the speech row and a collapsible clamped summary row
+  beneath it.
 
 Fetch the model once (gitignored, SHA-256 pinned):
 
@@ -267,7 +268,7 @@ prints top classes + verdict).
 
 | Route                          | Description                                   |
 | ------------------------------ | --------------------------------------------- |
-| `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` |
+| `GET /api/stations`            | `{id, label, url, state, pid, recordedSec, retentionSec, window: {from, to}, lastError}` — `recordedSec` is the retained recorded span across source segments and sealed chunks, capped at `retentionSec` |
 | `GET /api/stations/:id/segments` | `{id, from, to, liveAt, segments: [{seq, url, start, end}]}` (epoch seconds) |
 | `GET /api/stations/:id/labels` | `{id, from, to, labels: [{seq, start, end, kind}]}` — `kind` ∈ speech/music/other |
 | `GET /api/stations/:id/chunks` | `{id, from, to, chunks: [{start, end, kind, title?, summary?, text?, wav?}]}` — sorted by start; slimmed for the browser: the heavy per-segment arrays (`seqs`/`kinds`/`scores`) and full transcripts stay in the chunk JSON on disk, `title`/`summary` appear once BgGPT-analyzed, `text` is a ≤100-char excerpt appearing on stable speech chunks once transcribed, `wav` is the sealed chunk's WAV URL |
@@ -289,7 +290,8 @@ prints top classes + verdict).
 - Speech/music band under the timeline (amber = speech, blue = music,
   grey = other/unknown), refreshed with the 5 s poll; in chunk mode it shows
   the playing chunk's kind across its span
-- Chunk table (speech/music/other runs with start/end/duration) — rendered
+- Chunk table (start, title for analyzed speech or music/other kind label,
+  duration) — rendered
   from `/api/stations/:id/chunks` when the chunk builder has produced any,
   else merged client-side from the labels with the same 1.5 s rule. Clicking
   a sealed row plays its persisted WAV in the dedicated chunk-audio element;
@@ -301,10 +303,9 @@ prints top classes + verdict).
   trigger row playback. The row for the chunk under the playhead is
   highlighted while playing (including WAV playback), and each row's duration
   bar is proportional to the chunk's length. Chunks with a BgGPT analysis get
-  a title + summary row under them (summary two-line clamped, click to
-  expand), and chunks with a transcript get a transcript row below that (also
-  clamp/expand; the open state survives the 5 s re-render); the row tooltip
-  is the clipped transcript text itself (others show the seek hint)
+  the summary shown in a single row under the speech row (two-line clamped,
+  click to expand; the open state survives the 5 s re-render); the row
+  tooltip is the clipped transcript text itself (others show the seek hint)
 - LIVE button — server-anchored jump back to the edge; lights up when within
   30 s of live
 - Deep links: `/?station=<id>` auto-selects a station
