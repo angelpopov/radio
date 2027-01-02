@@ -18,7 +18,7 @@ const MODEL = path.join(ROOT, 'models', 'yamnet.onnx');
 const MAP = path.join(ROOT, 'models', 'yamnet_class_map.csv');
 const SR = 16000;
 const YW = 16000; // 1 s window
-const YH = 3840; // 0.24 s hop
+const YH = 7680; // 0.48 s hop (keep in sync with server.js)
 
 // keep in sync with server.js
 const SPEECH_RE =

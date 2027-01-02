@@ -46,7 +46,8 @@ gitignored because it carries the key:
 | `labelWorkers` | `2`      | Parallel speech/music classifiers    |
 | `chunkSec`     | `30`     | Chunk-builder cadence per station    |
 | `wavMaxAudioSec` | `900`  | Max chunk audio sealed into WAV per station per chunk-builder pass |
-| `sttThreads`   | `4`      | TinyASR threads for each background transcription job |
+| `sttWorkers`   | CPU ÷ `sttThreads` | Parallel background TinyASR jobs (default matches CPU threads) |
+| `sttThreads`   | `1`      | TinyASR threads for each background transcription job |
 | `bggpt`        | —        | `{ "apiKey", "model", "baseUrl" }` — BgGPT chunk analysis (see below); the key may also come from `BGGPT_API_KEY` |
 
 ### `stations.json`
@@ -111,11 +112,12 @@ Notable hls.js settings in `web/app.js`:
 [YAMNet](https://www.tensorflow.org/audio/set) (AudioSet CNN, 521 classes,
 run via `onnxruntime-node`) and folded into `speech` / `music` / `other`:
 
-- Pipeline: the reaper feeds settled, unlabeled segments into a queue; two
-  workers decode each to 16 kHz mono (`ffmpeg -vn -ac 1 -ar 16000`), run
-  1 s windows at 0.24 s hop through the model, average the class scores and
-  pick the winning group. ~0.25 s of inference per 10 s segment, ≈ half a
-  core for all stations.
+- Pipeline: the reaper feeds settled, unlabeled segments into a queue;
+  `labelWorkers` (default 2) workers decode each to 16 kHz mono
+  (`ffmpeg -vn -ac 1 -ar 16000`), run 1 s windows at 0.48 s hop through the
+  model with single-threaded ORT sessions, average the class scores and pick
+  the winning group. ~0.2 s CPU per 10 s segment, ≈ 0.3 core for all 14
+  stations at the default rate.
 - Result lands in a JSON sidecar (`buffer/<id>/seg_NNNNNN.json`, ~200 B)
   with `{start, end, kind, scores}`; the reaper deletes sidecars alongside
   their segments, and the UI draws them as a colored band under the
@@ -159,8 +161,8 @@ see below.)
   restart the two eras' bounds are anchored independently — the wall-clock
   distance between them is downtime plus anchoring/NTP noise, not a content
   boundary. Same kind either side of a hole is one passage. Continuous
-  `speech` runs longer than 40 minutes are then split at segment boundaries
-  so no speech chunk exceeds 40 minutes. Full 40-minute speech pieces are
+  `speech` runs longer than 20 minutes are then split at segment boundaries
+  so no speech chunk exceeds 20 minutes. Full 20-minute speech pieces are
   sealed on their first pass (new segments only append at the end), so a
   speech-only station still produces finished, transcribable chunks instead of
   a retention-window chunk that never repeats its `seqs`.
@@ -208,17 +210,20 @@ child, its 30 s cadence and its 120 s timeout, using
 and runs labels-only):
 
 - The queue scans `buffer/<id>/chunks/*.json` for sealed `speech` chunks with
-  no `text` field (an empty string is final), oldest first across all
-  stations, and drains continuously one chunk at a time. There is no
-  per-pass audio/chunk cap and no per-call timeout; it is kicked after each
-  station's builder pass, and failed jobs retry with exponential backoff
-  (30 s → 5 min). A sealed speech chunk keeps its persisted 16 kHz mono WAV,
-  so transcription works after the source segments are deleted.
+  no `text` field (an empty string is final), newest first across all
+  stations, and drains continuously with a pool of `sttWorkers` parallel
+  jobs. There is no per-pass audio/chunk cap and no per-call timeout; it is
+  kicked after each station's builder pass, and failed jobs retry with
+  exponential backoff (30 s → 5 min). A sealed speech chunk keeps its
+  persisted 16 kHz mono WAV, so transcription works after the source segments
+  are deleted.
 - Each job runs `tinyasr transcribe <chunk>.wav --model <pack> --language
   <lang> --threads <sttThreads> --json`. Language → pack comes from the
   station's `lang` field (`bg` → `bg-sr-hr-bs-sl-mk`, `en` →
-  `en-es-it-pt`, `ru` → `en-ru-uk`, `tr` → `tr-az`). Measured ~15× realtime
-  (bg) to ~30× (en) at 4 threads.
+  `en-es-it-pt`, `ru` → `en-ru-uk`, `tr` → `tr-az`). By default
+  `sttThreads` is 1 and `sttWorkers` is the available CPU count, so the
+  total worker threads match the CPUs. Measured ~15× realtime (bg) to ~30×
+  (en) at 4 threads.
 - The transcript is saved to the chunk JSON immediately via an atomic hidden
   temp + rename under the shared per-station chunk lock
   (`lib/chunks.mjs`), then carries forward across builder rewrites. The
@@ -234,7 +239,7 @@ lives in `server.js`) turns transcripts into a title + summary with the
 auth):
 
 - Candidates are sealed `speech` chunks with a non-empty `text` and no
-  `title`/`summary` yet, oldest first across all stations, drained one
+  `title`/`summary` yet, newest first across all stations, drained one
   request at a time and paced at 3 s between request starts (the 20 req/min
   ceiling). Kicked after each station's builder pass and at boot.
 - `model` defaults to `BgGPT-4-Q3.8-27B` (32k context, temp 0.6 — the

@@ -62,7 +62,7 @@ const LABEL_WORKERS = config.labelWorkers ?? 2;
 const LABEL_RETRIES = 3;
 const SR = 16000; // YAMNet sample rate
 const YW = 16000; // 1 s input window
-const YH = 3840; // 0.24 s hop between windows
+const YH = 7680; // 0.48 s hop between windows (YAMNet's native hop)
 const MAX_WINDOWS = 1500; // ~6 min of audio per segment, then subsample
 
 function log(rec, msg) {
@@ -273,7 +273,7 @@ async function reap(rec) {
 // ------------------------------------------------------------ classifier ---
 //
 // YAMNet (AudioSet CNN, 521 classes) via onnxruntime-node. Each 10 s segment
-// is decoded to 16 kHz mono PCM and run through 1 s windows at 0.24 s hop;
+// is decoded to 16 kHz mono PCM and run through 1 s windows at 0.48 s hop;
 // the per-class scores are averaged and folded into three groups.
 
 // AudioSet class grouping: explicit speech names first, then music keywords,
@@ -328,7 +328,13 @@ async function initClassifier() {
   }
   try {
     const ort = await import('onnxruntime-node');
-    const session = await ort.InferenceSession.create(path.join(MODEL_DIR, 'yamnet.onnx'));
+    // One thread per session: the label loops already overlap ffmpeg decode
+    // and inference, and ORT's default thread pool oversubscribes the CPU
+    // (and spins while busy) on small hosts.
+    const session = await ort.InferenceSession.create(path.join(MODEL_DIR, 'yamnet.onnx'), {
+      intraOpNumThreads: 1,
+      interOpNumThreads: 1,
+    });
     classifier = { ort, session, groups: buildGroups(names), n: names.length };
     const g = classifier.groups;
     console.log(
@@ -829,19 +835,19 @@ const CHUNK_INTERVAL_MS = (config.chunkSec ?? 30) * 1000;
 const CHUNK_TIMEOUT_MS = 120_000; // a wedged child must not stall the chain
 
 // Background transcription queue: scans sealed speech chunks without text
-// across all stations, oldest first, one TinyASR child at a time. No
-// per-pass audio/chunk cap or call timeout — it runs independently of the
-// chunk-builder child and its 120 s timeout.
+// across all stations, newest first, and runs a pool of TinyASR children.
+// By default the pool matches the available CPUs (workers × threads).
 const sttQueue = createSttQueue({
   root: ROOT,
   stations,
   bufferDir: BUFFER_DIR,
   retentionSec: RETENTION,
-  threads: config.sttThreads ?? 4,
+  threads: config.sttThreads ?? 1,
+  workers: config.sttWorkers,
 });
 
 // Background BgGPT analysis queue: scans sealed speech chunks that have a
-// transcript but no title/summary yet, oldest first, one API request at a
+// transcript but no title/summary yet, newest first, one API request at a
 // time (paced for the 20 req/min ceiling), and persists `title`/`summary`
 // back into the chunk JSON.
 const bggptQueue = createBggptQueue({

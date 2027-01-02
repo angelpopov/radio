@@ -72,7 +72,7 @@ const CHUNKS_SUBDIR = 'chunks';
 
 const GAP_SEC = 1.5; // two labels closer than this belong to the same chunk
 const MIN_CHUNK_SEC = 30; // shorter runs are absorbed by their neighbour
-const MAX_SPEECH_SEC = 40 * 60; // split continuous speech runs longer than this
+const MAX_SPEECH_SEC = 20 * 60; // split continuous speech runs longer than this
 
 const argv = process.argv.slice(2);
 const DRY_RUN = argv.includes('--dry-run');
