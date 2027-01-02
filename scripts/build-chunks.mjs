@@ -15,9 +15,9 @@
 //
 // Completed chunks are sealed: a WAV made by concatenating the chunk's
 // segments is written next to the JSON, then the source seg_*.ts/.json files
-// are moved to buffer/seq/<station>/ for debugging (the WAV replaces them for
-// this span). Sealed chunks are preserved from their JSON/WAV on later passes
-// and follow retentionSec with everything else. Speech chunks are written as
+// are deleted (the WAV replaces them for this span). Sealed chunks are
+// preserved from their JSON/WAV on later passes and follow retentionSec with
+// everything else. Speech chunks are written as
 // 16 kHz mono WAV (TinyASR input); music chunks as 48 kHz stereo; other chunks
 // preserve the source sample rate and channels.
 //
@@ -53,7 +53,7 @@ import {
 } from '../lib/chunks.mjs';
 import {
   SEG_JSON,
-  archiveSegmentFile,
+  deleteSegmentFile,
   listSegments,
   segmentBounds,
   settledInWindow,
@@ -72,6 +72,7 @@ const CHUNKS_SUBDIR = 'chunks';
 
 const GAP_SEC = 1.5; // two labels closer than this belong to the same chunk
 const MIN_CHUNK_SEC = 30; // shorter runs are absorbed by their neighbour
+const MAX_SPEECH_SEC = 40 * 60; // split continuous speech runs longer than this
 
 const argv = process.argv.slice(2);
 const DRY_RUN = argv.includes('--dry-run');
@@ -143,6 +144,45 @@ function mergeSameKind(runs) {
     } else {
       out.push(r);
     }
+  }
+  return out;
+}
+
+// Continuous speech on a talk station can span the whole retention window.
+// Cap each speech chunk at MAX_SPEECH_SEC by cutting the run at a segment
+// boundary, keeping every piece within the limit (music/other stay whole).
+// A full piece is final by construction (new segments only append at the
+// end); marking it `capped` lets the builder seal it on its first pass
+// instead of waiting for identical seqs. That also breaks the sliding-window
+// deadlock: on a speech-only station the oldest segment disappears from the
+// retention window every tick, so a relative run would never repeat its seqs.
+// Sorting here is safe: the active-chunk mapping sorts items anyway.
+function splitLongSpeech(runs) {
+  const out = [];
+  for (const r of runs) {
+    if (r.kind !== 'speech' || r.end - r.start <= MAX_SPEECH_SEC) {
+      out.push(r);
+      continue;
+    }
+    const items = [...r.items].sort((a, b) => a.start - b.start || a.seq - b.seq);
+    const push = (piece) => {
+      if (piece.end - piece.start >= MAX_SPEECH_SEC - SEGMENT) piece.capped = true;
+      out.push(piece);
+    };
+    let cur = null;
+    for (const it of items) {
+      if (cur && it.end - cur.start > MAX_SPEECH_SEC) {
+        push(cur);
+        cur = null;
+      }
+      if (!cur) {
+        cur = { kind: r.kind, start: it.start, end: it.end, items: [it] };
+      } else {
+        cur.end = Math.max(cur.end, it.end);
+        cur.items.push(it);
+      }
+    }
+    if (cur) push(cur);
   }
   return out;
 }
@@ -350,11 +390,12 @@ async function buildStation(station, index) {
   const items = (await readLabels(dir, boundBySeq, fromSec)).filter(
     (it) => !sealedSeqSet.has(it.seq)
   );
-  const runs = mergeSameKind(absorbShort(groupRuns(items)));
+  const runs = splitLongSpeech(mergeSameKind(absorbShort(groupRuns(items))));
 
+  const cappedChunks = new WeakSet();
   const activeChunks = runs.map((r) => {
     r.items.sort((a, b) => a.start - b.start || a.seq - b.seq);
-    return {
+    const chunk = {
       station: station.id,
       id: index + 1,
       start: ms(r.start),
@@ -365,6 +406,8 @@ async function buildStation(station, index) {
       kinds: r.items.map((i) => i.kind),
       scores: r.items.map((i) => i.scores),
     };
+    if (r.capped) cappedChunks.add(chunk);
+    return chunk;
   });
   activeChunks.sort((a, b) => a.start - b.start);
 
@@ -377,7 +420,7 @@ async function buildStation(station, index) {
     wavs: 0,
     wavAudioSec: 0,
     wavMs: 0,
-    archived: 0,
+    deleted: 0,
   };
 
   if (DRY_RUN) {
@@ -407,7 +450,13 @@ async function buildStation(station, index) {
         if (typeof prev.obj.text === 'string') chunk.text = prev.obj.text;
       }
     }
-    entries.push({ name, chunk, raw: prevRaw, sealed: false, stable });
+    entries.push({
+      name,
+      chunk,
+      raw: prevRaw,
+      sealed: false,
+      stable: stable || cappedChunks.has(chunk),
+    });
   }
 
   // Combined order is wall-clock; id stays 1-based per station like before.
@@ -450,27 +499,22 @@ async function buildStation(station, index) {
   const writeEntries = async () => {
     for (const entry of entries) await writeEntry(entry);
   };
-  // Source segments/sidecars are only moved out of the station dir after
-  // their sealed JSON and WAV are on disk. They go to buffer/seq/<station>/
-  // instead of being deleted so sealed source material stays available for
-  // debugging. Idempotent: leftover files from a crash are archived on the
+  // Source segments/sidecars are only deleted after their sealed JSON and WAV
+  // are on disk. Idempotent: leftover files from a crash are deleted on the
   // next pass too.
-  const archiveDir = path.join(BUFFER_DIR, 'seq', station.id);
-  const archiveSources = async (entry) => {
+  const deleteSources = async (entry) => {
     const chunk = entry.chunk;
     if (typeof chunk.wav !== 'string') return;
     for (const seq of chunk.seqs ?? []) {
       if (segSeqs.has(seq)) {
-        const name = segName(seq, 'ts');
-        if (await archiveSegmentFile(segPath(dir, seq, 'ts'), archiveDir, name)) {
-          stats.archived++;
+        if (await deleteSegmentFile(segPath(dir, seq, 'ts'))) {
+          stats.deleted++;
         }
         segSeqs.delete(seq);
       }
       if (labeled.has(seq)) {
-        const name = segName(seq, 'json');
-        if (await archiveSegmentFile(segPath(dir, seq, 'json'), archiveDir, name)) {
-          stats.archived++;
+        if (await deleteSegmentFile(segPath(dir, seq, 'json'))) {
+          stats.deleted++;
         }
         labeled.delete(seq);
       }
@@ -478,12 +522,12 @@ async function buildStation(station, index) {
   };
   // Leftovers from a pass killed between the JSON rename and source cleanup.
   for (const entry of entries) {
-    if (entry.sealed) await archiveSources(entry);
+    if (entry.sealed) await deleteSources(entry);
   }
 
   // Complete stable chunks: build WAV, mark sealed, persist its JSON, then
-  // move its source segs immediately so sealing survives a child killed later
-  // in the pass (e.g. during the next WAV).
+  // delete its source segs immediately so sealing survives a child killed
+  // later in the pass (e.g. during the next WAV).
   const wavT0 = Date.now();
   let tmpDir = null;
   let wavAttemptedAudioSec = 0;
@@ -517,7 +561,7 @@ async function buildStation(station, index) {
       stats.wavs++;
       stats.wavAudioSec += chunk.duration;
       await writeEntry(entry);
-      await archiveSources(entry);
+      await deleteSources(entry);
     }
   } finally {
     if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -587,12 +631,12 @@ for (const station of selected) {
     if (DRY_RUN) continue;
     // Silent when nothing moved: nine stations every 30 s would otherwise
     // bury server.log.
-    if (s.written || s.pruned || s.wavs || s.archived) {
+    if (s.written || s.pruned || s.wavs || s.deleted) {
       console.log(
         `[chunks] ${station.id}: ${s.chunks} chunks from ${s.segments} labels, ` +
           `${s.written} written, ${s.pruned} pruned` +
           (s.wavs ? `, ${s.wavs} wavs (${s.wavAudioSec}s audio, ${s.wavMs} ms)` : '') +
-          (s.archived ? `, ${s.archived} seq files archived` : '') +
+          (s.deleted ? `, ${s.deleted} seq files deleted` : '') +
           ` (${Date.now() - t0} ms)`
       );
     }

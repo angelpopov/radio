@@ -55,7 +55,8 @@ Array of `{ "id", "label", "url", "lang" }`. The `id` is used for the buffer
 directory and URL paths; `lang` picks the TinyASR model pack for chunk
 transcription (see Chunking); editing this file requires a restart (no UI
 station editing yet). Current list: Хоризонт, Зорана, Дарик, Епархийски глас,
-bTV, Nova News, BBC, Радио 1, Радио Фокус.
+bTV, Nova News, BBC News, WRN Europe, NPR, CGTN Radio, Sputnik, TRT Radyo
+Haber, Радио 1, Радио Фокус.
 
 ## How it works
 
@@ -88,11 +89,9 @@ counts as settled once it's untouched for ≥2 s and non-empty. A recorder
 restart starts a new seq run, preserving the real gap and emitting an HLS
 discontinuity.
 
-**Reaper** — every 15 s, moves segments older than `retentionSec` + 2×
-`segmentSec` out of the station dir. For debugging, removed segment/sidecar
-files (from retention or chunk sealing) are moved to
-`buffer/seq/<station>/` under their original names instead of being deleted;
-this archive is never pruned automatically.
+**Reaper** — every 15 s, deletes segments older than `retentionSec` + 2×
+`segmentSec` out of the station dir. Removed segment/sidecar files (from
+retention or chunk sealing) are deleted outright.
 
 **Playback** — the server builds a sliding HLS playlist from the settled
 segments, each tagged with `#EXT-X-PROGRAM-DATE-TIME` derived from its mtime.
@@ -116,7 +115,7 @@ run via `onnxruntime-node`) and folded into `speech` / `music` / `other`:
   workers decode each to 16 kHz mono (`ffmpeg -vn -ac 1 -ar 16000`), run
   1 s windows at 0.24 s hop through the model, average the class scores and
   pick the winning group. ~0.25 s of inference per 10 s segment, ≈ half a
-  core for all nine stations.
+  core for all stations.
 - Result lands in a JSON sidecar (`buffer/<id>/seg_NNNNNN.json`, ~200 B)
   with `{start, end, kind, scores}`; the reaper deletes sidecars alongside
   their segments, and the UI draws them as a colored band under the
@@ -159,7 +158,12 @@ see below.)
   back-to-back (a passage split by 10 s jingle labels), and after a recorder
   restart the two eras' bounds are anchored independently — the wall-clock
   distance between them is downtime plus anchoring/NTP noise, not a content
-  boundary. Same kind either side of a hole is one passage.
+  boundary. Same kind either side of a hole is one passage. Continuous
+  `speech` runs longer than 40 minutes are then split at segment boundaries
+  so no speech chunk exceeds 40 minutes. Full 40-minute speech pieces are
+  sealed on their first pass (new segments only append at the end), so a
+  speech-only station still produces finished, transcribable chunks instead of
+  a retention-window chunk that never repeats its `seqs`.
 - **Sealing** — when a chunk's `seqs` are unchanged from the previous pass,
   it is completed: its segments are concatenated with ffmpeg
   (`-fflags +genpts`, bridging recorder restart holes) into
@@ -168,14 +172,13 @@ see below.)
   48 kHz stereo `pcm_s16le`; `other` chunks preserve the source sample rate
   and channels. The JSON gets `"wav": "<name>.wav"`, is written atomically,
   and only then are the source `seg_*.ts` and `seg_*.json` files for its
-  `seqs` moved to `buffer/seq/<station>/` for debugging. A failed WAV build
-  leaves everything untouched and retries next pass. Sealed chunks are loaded
-  from their JSON/WAV on later passes (their source labels are gone) and
-  follow `retentionSec` like everything else — old sealed JSON + WAV are
-  pruned together. Leftover temp files and source files from a crash are
-  cleaned idempotently. Sealing is budgeted by `wavMaxAudioSec` (900 s) per
-  station pass, with at most one oversized chunk per pass, so the initial
-  backfill drains across passes.
+  `seqs` deleted. A failed WAV build leaves everything untouched and retries
+  next pass. Sealed chunks are loaded from their JSON/WAV on later passes
+  (their source labels are gone) and follow `retentionSec` like everything
+  else — old sealed JSON + WAV are pruned together. Leftover temp files and
+  source files from a crash are cleaned idempotently. Sealing is budgeted by
+  `wavMaxAudioSec` (900 s) per station pass, with at most one oversized chunk
+  per pass, so the initial backfill drains across passes.
 - WAV creation writes a hidden temp file in `chunks/` (unique per chunk) and
   ffmpeg runs with `-y` and `-f wav`: without `-y` an existing output file
   triggers the overwrite prompt, the ignored stdin answers EOF, and ffmpeg
@@ -210,11 +213,12 @@ and runs labels-only):
   per-pass audio/chunk cap and no per-call timeout; it is kicked after each
   station's builder pass, and failed jobs retry with exponential backoff
   (30 s → 5 min). A sealed speech chunk keeps its persisted 16 kHz mono WAV,
-  so transcription works after the source segments are archived.
+  so transcription works after the source segments are deleted.
 - Each job runs `tinyasr transcribe <chunk>.wav --model <pack> --language
   <lang> --threads <sttThreads> --json`. Language → pack comes from the
   station's `lang` field (`bg` → `bg-sr-hr-bs-sl-mk`, `en` →
-  `en-es-it-pt`). Measured ~15× realtime (bg) to ~30× (en) at 4 threads.
+  `en-es-it-pt`, `ru` → `en-ru-uk`, `tr` → `tr-az`). Measured ~15× realtime
+  (bg) to ~30× (en) at 4 threads.
 - The transcript is saved to the chunk JSON immediately via an atomic hidden
   temp + rename under the shared per-station chunk lock
   (`lib/chunks.mjs`), then carries forward across builder rewrites. The
@@ -237,10 +241,10 @@ auth):
   recommended setting); `baseUrl` defaults to `https://api.bggpt.ai/v1`.
   The key comes from `config.bggpt.apiKey` or `BGGPT_API_KEY`; without a key
   the queue logs one line and stays idle.
-- The prompt asks for strict JSON `{"title": "…", "summary": "…"}` (same
-  language as the transcript; ≤120-char title, summary as a 3–6 item
-  newline-separated `- ` bullet list). Fences and leading prose are tolerated —
-  the outermost JSON object is extracted.
+- The prompt asks for strict JSON `{"title": "…", "summary": "…"}` (both title
+  and summary in Bulgarian regardless of the transcript's language; ≤120-char
+  title, summary as a newline-separated `- ` bullet list). Fences and leading
+  prose are tolerated — the outermost JSON object is extracted.
   `max_tokens` is 2048 because reasoning tokens count against it; 1024 can
   truncate the reply mid-JSON on longer transcripts.
 - Results are persisted immediately into the chunk JSON under the shared
@@ -315,10 +319,13 @@ prints top classes + verdict).
 - **Зорана** delivers audio ~5–10 s after connect (silence at stream start).
 - **Nova News** and **Радио 1** are 302 redirects to streamtheworld edges;
   the supervisor's restart-on-rotation handles address changes.
-- **BBC** has periodic daily cutouts; the playlist simply has a PDT hole
+- **BBC News** uses the official BBC Sounds Live News HLS audio stream
+  (AAC); it has periodic daily cutouts, and the playlist simply has a PDT hole
   there (segments are bounded nominally, so no stretched EXTINFs).
 - **Епархийски глас** must use the `jump.bg:2199` proxy URL — the origin
   server's TLS cert is expired.
+- **TRT Radyo Haber** uses the official TRT player stream URL
+  (`trt.radyotvonline.net/trthaber`), an AAC Icecast feed.
 
 ## Implementation notes
 
@@ -335,10 +342,10 @@ prints top classes + verdict).
   `end = mtime, start = end − 10 s` left 3–4 s holes whenever ntpd stepped
   the clock. Seq jumps still preserve the real gap between recording runs.
 - **Sealed chunks replace their source segments.** Once a chunk's WAV is
-  ready, its `seg_*.ts`/`seg_*.json` files are moved to
-  `buffer/seq/<station>/` (debug archive), so the HLS/DVR timeline only spans
-  the still-unsealed/live segments; sealed chunk rows and their WAVs remain
-  available from the chunk table until `retentionSec` expires. WAV playback uses a second `<audio>` element while hls.js stays
+  ready, its `seg_*.ts`/`seg_*.json` files are deleted, so the HLS/DVR
+  timeline only spans the still-unsealed/live segments; sealed chunk rows and
+  their WAVs remain available from the chunk table until `retentionSec`
+  expires. WAV playback uses a second `<audio>` element while hls.js stays
   attached to the first, so switching between sealed WAV and the live DVR is
   just pause/play + mode state.
 - **Wall time propagates from a seek anchor, not from the fragment list.**

@@ -2,8 +2,7 @@
 //
 // For every station in stations.json, a supervised ffmpeg process records the
 // live stream into fixed-length MPEG-TS segments (copy, no transcoding).
-// A reaper moves segments older than the retention window (1 h by default) to
-// the debug archive buffer/seq/<station>/ (for debugging; nothing is deleted).
+// A reaper deletes segments older than the retention window (1 h by default).
 // Each settled segment is classified speech/music/other by YAMNet (ONNX) and
 // the label lands in a JSON sidecar next to the segment, so the UI can draw a
 // content band under the timeline. An HTTP server exposes:
@@ -30,7 +29,7 @@ import { createBggptQueue } from './lib/bggpt-queue.mjs';
 import { CHUNK_JSON_RE } from './lib/chunks.mjs';
 import {
   SEG_JSON,
-  archiveSegmentFile,
+  deleteSegmentFile,
   sidecarOf,
   listSegments,
   segmentBounds,
@@ -210,10 +209,10 @@ async function initRecorder(station, delayMs) {
 // ----------------------------------------------------------------- reaper --
 // also feeds the classification queue and cleans sidecars
 
-// Sealed chunks replace their source segments (which move to the debug
-// archive), so counting only the remaining seg_*.ts files makes recordedSec
-// drop back to the current unsealed tail. Include chunk JSON spans in the
-// retained recording span alongside settled source segments.
+// Sealed chunks replace their source segments (which are deleted), so
+// counting only the remaining seg_*.ts files makes recordedSec drop back to
+// the current unsealed tail. Include chunk JSON spans in the retained
+// recording span alongside settled source segments.
 async function chunkSpan(chunksDir, fromMs) {
   let names;
   try {
@@ -247,12 +246,11 @@ async function reap(rec) {
   const now = Date.now();
   const { segs, labeled } = await listSegments(rec.dir);
   const cutoff = now - (RETENTION + 2 * SEGMENT) * 1000;
-  const archiveDir = path.join(BUFFER_DIR, 'seq', rec.station.id);
   for (const s of segs) {
     if (s.mtime < cutoff) {
       const side = sidecarOf(s.name);
-      await archiveSegmentFile(path.join(rec.dir, s.name), archiveDir, s.name);
-      await archiveSegmentFile(path.join(rec.dir, side), archiveDir, side);
+      await deleteSegmentFile(path.join(rec.dir, s.name));
+      await deleteSegmentFile(path.join(rec.dir, side));
     }
   }
   // recorded span = earliest retained settled segment or chunk start .. latest

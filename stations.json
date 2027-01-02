@@ -37,9 +37,39 @@
   },
   {
     "id": "bbc",
-    "label": "BBC",
-    "url": "https://stream.live.vc.bbcmedia.co.uk/bbc_world_service",
+    "label": "BBC News",
+    "url": "https://a.files.bbci.co.uk/ms6/live/3441A116-B12E-4D2F-ACA8-C1984642FA4B/audio/simulcast/hls/nonuk/pc_hd_abr_v2/ak/bbc_sounds_news.m3u8",
     "lang": "en"
+  },
+  {
+    "id": "wrn-europe",
+    "label": "WRN Europe",
+    "url": "http://streaming.edmradio.online:8025/WRN-E",
+    "lang": "en"
+  },
+  {
+    "id": "npr",
+    "label": "NPR",
+    "url": "https://npr-ice.streamguys1.com/live.mp3",
+    "lang": "en"
+  },
+  {
+    "id": "cgtn-radio",
+    "label": "CGTN Radio",
+    "url": "https://sk.cri.cn/am846.m3u8",
+    "lang": "en"
+  },
+  {
+    "id": "sputnik-ru",
+    "label": "Sputnik",
+    "url": "https://icecast-rian.cdnvideo.ru/voicerus",
+    "lang": "ru"
+  },
+  {
+    "id": "trt-haber",
+    "label": "TRT Radyo Haber",
+    "url": "https://trt.radyotvonline.net/trthaber",
+    "lang": "tr"
   },
   {
     "id": "radio-1",
